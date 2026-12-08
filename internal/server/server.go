@@ -2559,6 +2559,18 @@ func (s *Server) HealthCheck(ctx context.Context, req *rpc.HealthCheckRequest) (
 	cfg := s.currentConfig()
 	localToken := cfg.Pulse.ClusterToken
 
+	// A peer still on the token this node has just replaced is a member that
+	// has not yet received the rotation (END-3614). Answered as one, and with
+	// the token it sent rather than the new one: its own check compares the
+	// echo against what it holds, so echoing the new token would read to it as
+	// a different cluster -- and it would hand the new token to a holder of the
+	// old, which is what the rotation exists to stop.
+	if req.ClusterToken != "" && !tokensEqual(req.ClusterToken, localToken) &&
+		s.memberList != nil && s.memberList.IsRetiredClusterToken(req.ClusterToken, time.Now()) {
+		s.logger.Debug("HealthCheck from a peer still on the replaced cluster token", "node", req.NodeId)
+		localToken = req.ClusterToken
+	}
+
 	// Validate cluster membership token when provided
 	if req.ClusterToken != "" && !tokensEqual(req.ClusterToken, localToken) {
 		// Warn level, and a real mismatch repeats every health-check tick, so this
@@ -5227,14 +5239,14 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	}
 
 	// Generate certificates for mTLS
-	if os.Getenv("PULSEHA_TEST") != "true" {
+	testMode := os.Getenv("PULSEHA_TEST") == "true"
+	if !testMode {
 		// Ensure, not generate, for the reason given at the other call site (#111):
 		// a certificate that is replaced on every start cannot be an identity.
 		generated, reason, err := security.EnsureCertificates(hostname)
 		switch {
 		case err != nil:
 			s.logger.Warn("Failed to generate certificates", "error", err, "reason", reason)
-			// Continue without TLS for now
 		case generated:
 			s.logger.Warn("Generated new TLS certificates for this node", "reason", reason)
 		default:
@@ -5242,6 +5254,41 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 		}
 	} else {
 		s.logger.Debug("PULSEHA_TEST=true: skipping certificate generation in CreateCluster")
+	}
+
+	// A new cluster starts on tls_mode=required (END-3614, ADR-0007), so it never
+	// spends a moment in plaintext.
+	//
+	// A cluster of one meets tlsPreconditionsMet the moment its only node has a
+	// certificate in the config, so there is no migration to stage: the node's
+	// certificate goes into its entry here, rather than waiting for
+	// PublishLocalCertificate on the next start, and the listener Reconfigure
+	// starts below serves TLS from the first connection. ADR-0005 verified a join
+	// into a cluster that was on required from the start.
+	//
+	// The keypair is loaded, not only the certificate read, because the listener
+	// needs both and a certificate whose key is gone would leave a cluster that
+	// cannot serve at all. Without a usable keypair the create is refused rather
+	// than started in plaintext: a cluster that quietly began permissive is the
+	// state this change exists to end, and it would stay that way until somebody
+	// noticed. The test harness runs with no certificates (PULSEHA_TEST skips
+	// them), and is the one place a cluster still starts permissive for want of
+	// one.
+	tlsMode := config.TLSModeRequired
+	localCert := ""
+	if _, err := clustertls.LocalKeypair(s.certDir); err != nil {
+		if !testMode {
+			s.logger.Error("CreateCluster refused: this node has no usable TLS keypair", "error", err)
+			return &rpc.CreateClusterResponse{
+				Success: false,
+				Message: fmt.Sprintf("this node has no usable TLS certificate, and a new cluster "+
+					"requires one: %v", err),
+			}, nil
+		}
+		s.logger.Debug("PULSEHA_TEST=true and no keypair: creating the cluster permissive")
+		tlsMode = config.TLSModePermissive
+	} else {
+		localCert = s.localCertificatePEM()
 	}
 
 	// Generate a unique node ID
@@ -5267,6 +5314,7 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 		IP:       req.BindIp,
 		Port:     bindPort,
 		IPGroups: make(map[string][]string),
+		TLSCert:  localCert,
 	}
 
 	// Set local node to the generated ID
@@ -5274,6 +5322,7 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 
 	// Set the cluster mode
 	s.config.Pulse.Mode = req.Mode
+	s.config.Pulse.TLSMode = tlsMode
 
 	// Create default IP groups for each network interface
 	interfaces, err := net.Interfaces()
@@ -5398,12 +5447,15 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	s.logger.Info("Cluster created successfully")
+	s.logger.Info("Cluster created successfully", "tls_mode", tlsMode)
 	return &rpc.CreateClusterResponse{
 		Success: true,
 		Message: "cluster created successfully",
-		Token:   clusterToken,
-		NodeId:  nodeID,
+		// The join token as an operator carries it: on a required cluster that is
+		// the secret plus this node's fingerprint, and the bare secret would send
+		// the joiner at the TLS listener in plaintext, to be refused.
+		Token:  s.presentableTokenLocked(s.config, clusterToken),
+		NodeId: nodeID,
 	}, nil
 }
 
@@ -5448,6 +5500,7 @@ func (s *Server) Token(ctx context.Context, req *rpc.TokenRequest) (*rpc.TokenRe
 	}
 
 	// Update the config
+	s.retireClusterToken(currentToken)
 	s.config.Pulse.ClusterToken = newToken
 
 	// TODO: Implement cluster-wide config synchronization
@@ -5960,6 +6013,13 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		}
 
 		s.config = newConfig
+
+		// The sender has rotated the cluster token, so peers that have not yet
+		// heard are still on the one this node is about to stop using
+		// (END-3614). See membership.RetiredClusterTokenGrace.
+		if cur.Pulse.ClusterToken != "" && newConfig.Pulse.ClusterToken != cur.Pulse.ClusterToken {
+			s.retireClusterToken(cur.Pulse.ClusterToken)
+		}
 
 		// Adopted in the same critical section as the pointer swap, and only once
 		// the config is actually in place: a save failure above cannot make this

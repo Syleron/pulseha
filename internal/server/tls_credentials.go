@@ -235,9 +235,10 @@ func (s *Server) dropPeerConnectionsOnTermsChange(tlsRequired bool) {
 // EnforceIdentityGuard keeps this node out of failover promotion while the
 // cluster knows it by a certificate it no longer holds.
 //
-// The state: EnsureCertificates regenerated — an expiry, the 30-day renewal
-// window, a hostname change, clock skew — and on a `required` cluster the new
-// certificate is in nobody's trust set. The failure is asymmetric in a way that
+// The state: EnsureCertificates regenerated, and on a `required` cluster the new
+// certificate is in nobody's trust set. Since END-3614 it regenerates only for a
+// key pair that is missing or unreadable (ADR-0007), never for a date or a name,
+// so this is a node that lost its identity rather than one that renewed it. The failure is asymmetric in a way that
 // is not obvious from either side:
 //
 //   - peers can still reach this node. Their certificates are in *its* trust

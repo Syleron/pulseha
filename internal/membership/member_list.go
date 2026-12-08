@@ -1,9 +1,11 @@
 package membership
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"sort"
 	"sync/atomic"
+	"time"
 
 	log "github.com/charmbracelet/log"
 	"github.com/syleron/pulseha/internal/ipam"
@@ -31,6 +33,56 @@ type MemberList struct {
 	// suite found it on the first run, which the unit suite could not: nothing
 	// there drives a member all the way to dialling.
 	certDir atomic.Pointer[string]
+
+	// retiredToken is the cluster token this node held before its most recent
+	// change, and until when a peer presenting it is read as behind rather than
+	// foreign. See RetireClusterToken. Atomic for the same reason as certDir: the
+	// health checker and the HealthCheck handler both read it on every call.
+	retiredToken atomic.Pointer[retiredClusterToken]
+}
+
+// RetiredClusterTokenGrace is how long a replaced cluster token keeps being
+// recognised as this cluster's (END-3614).
+//
+// A rotation reaches the peers by broadcast, so for a moment the nodes hold
+// different tokens, and a health check reads a different token as a different
+// cluster and latches that verdict until a later deep check (every fifth cycle)
+// confirms otherwise. With a slow hcs_interval that latch outlasts fo_limit, and
+// a token rotation turns into a failover. The broadcast takes well under a
+// second on a healthy cluster; two minutes also covers the broadcaster's retries
+// to a peer that missed it. After that a peer still holding the old token is
+// treated as the different cluster it then is.
+const RetiredClusterTokenGrace = 2 * time.Minute
+
+type retiredClusterToken struct {
+	token string
+	until time.Time
+}
+
+// RetireClusterToken records that this node has stopped using token, and that a
+// peer presenting it until the given time is a member that has not yet heard of
+// the change rather than a node from another cluster.
+//
+// Only the health check consults it. It does not let the retired token join,
+// vote, or do anything else: a token is retired because it may have been seen,
+// and the health check is the one place where mistaking a lagging peer for a
+// foreign one costs a failover.
+func (m *MemberList) RetireClusterToken(token string, until time.Time) {
+	if token == "" {
+		return
+	}
+	m.retiredToken.Store(&retiredClusterToken{token: token, until: until})
+}
+
+// IsRetiredClusterToken reports whether token is the one this node retired, and
+// the grace period has not yet run out. Constant-time, because the HealthCheck
+// handler calls it with a token any peer can send.
+func (m *MemberList) IsRetiredClusterToken(token string, now time.Time) bool {
+	r := m.retiredToken.Load()
+	if r == nil || token == "" || now.After(r.until) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(r.token)) == 1
 }
 
 // SetCertDir points this node's TLS identity at a directory other than the

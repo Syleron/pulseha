@@ -1,6 +1,9 @@
 package security
 
 import (
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,22 +117,26 @@ func TestUnusableCertificatesAreReplaced(t *testing.T) {
 			},
 			want: "not a PEM certificate",
 		},
-		"a node certificate signed by a different CA": {
+		"a node key that does not belong to the node certificate": {
 			// The half-written state: the two files are written separately, so a
-			// crash between the renames leaves a pair that does not belong together
-			// and that nobody else can verify.
+			// crash between the renames can leave a certificate whose key is gone,
+			// and that certificate cannot be served.
 			break_: func(t *testing.T, dir string) {
 				other := t.TempDir()
 				prev := CertDir
 				CertDir = other
 				if err := GenerateCertificates("node-a"); err != nil {
-					t.Fatalf("second CA: %v", err)
+					t.Fatalf("second identity: %v", err)
 				}
 				CertDir = prev
-				b, _ := os.ReadFile(filepath.Join(other, "ca.crt"))
-				os.WriteFile(filepath.Join(dir, "ca.crt"), b, 0644)
+				b, _ := os.ReadFile(filepath.Join(other, "pulseha.key"))
+				os.WriteFile(filepath.Join(dir, "pulseha.key"), b, 0600)
 			},
-			want: "not signed by the CA",
+			want: "does not match the node key",
+		},
+		"a deleted node key": {
+			break_: func(t *testing.T, dir string) { os.Remove(filepath.Join(dir, "pulseha.key")) },
+			want:   "node key is missing",
 		},
 	}
 
@@ -152,49 +159,111 @@ func TestUnusableCertificatesAreReplaced(t *testing.T) {
 	}
 }
 
-// A renamed host needs a new certificate; the alternative is a node presenting a
-// name it no longer has.
-func TestARenamedHostGetsANewCertificate(t *testing.T) {
-	certFixture(t, "node-a")
+// A node's identity is its key pair, pinned by the hash of its certificate, so
+// nothing about the certificate's subject, dates or issuer is a reason to
+// replace it (END-3614, ADR-0007). Under tls_mode=required a replacement is a
+// certificate in nobody's trust set, and the node is cut off from its cluster.
+//
+// Each case is one of the triggers the check used to have. The negative control
+// is TestUnusableCertificatesAreReplaced: the same EnsureCertificates still
+// regenerates when the key pair is missing or unreadable.
+func TestTheIdentityIsKeptWhateverTheCertificateSays(t *testing.T) {
+	cases := map[string]struct {
+		hostname string
+		break_   func(t *testing.T, dir string)
+	}{
+		"a renamed host": {hostname: "node-b"},
+		"a node certificate inside the old renewal window": {
+			hostname: "node-a",
+			break_: func(t *testing.T, dir string) {
+				rewriteNodeCert(t, dir, time.Now().AddDate(0, 0, 5))
+			},
+		},
+		"an expired node certificate": {
+			hostname: "node-a",
+			break_: func(t *testing.T, dir string) {
+				rewriteNodeCert(t, dir, time.Now().AddDate(0, 0, -1))
+			},
+		},
+		"a node certificate signed by a different CA": {
+			hostname: "node-a",
+			break_: func(t *testing.T, dir string) {
+				other := t.TempDir()
+				prev := CertDir
+				CertDir = other
+				if err := GenerateCertificates("node-a"); err != nil {
+					t.Fatalf("second CA: %v", err)
+				}
+				CertDir = prev
+				for _, name := range []string{"ca.crt", "ca.key"} {
+					b, _ := os.ReadFile(filepath.Join(other, name))
+					os.WriteFile(filepath.Join(dir, name), b, 0600)
+				}
+			},
+		},
+	}
 
-	generated, reason, err := EnsureCertificates("node-b")
-	if err != nil {
-		t.Fatalf("EnsureCertificates: %v", err)
-	}
-	if !generated {
-		t.Fatal("kept a certificate naming the old hostname")
-	}
-	if !strings.Contains(reason, "node-a") || !strings.Contains(reason, "node-b") {
-		t.Errorf("reason = %q, want it to name both the old and the new host", reason)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir, _ := certFixture(t, "node-a")
+			if tc.break_ != nil {
+				tc.break_(t, dir)
+			}
+			before := map[string][]byte{}
+			for _, f := range []string{"ca.crt", "ca.key", "pulseha.crt", "pulseha.key"} {
+				b, err := os.ReadFile(filepath.Join(dir, f))
+				if err != nil {
+					t.Fatalf("read %s: %v", f, err)
+				}
+				before[f] = b
+			}
+
+			generated, reason, err := EnsureCertificates(tc.hostname)
+			if err != nil {
+				t.Fatalf("EnsureCertificates: %v", err)
+			}
+			if generated {
+				t.Fatalf("replaced this node's identity (reason %q)", reason)
+			}
+			if !filesUnchanged(t, dir, before) {
+				t.Error("certificate files changed although nothing was generated")
+			}
+		})
 	}
 }
 
-// Expiry is checked against a clock rather than time.Now, so the renewal window
-// can be exercised without waiting a year for it.
-func TestExpiryAndRenewalAreDetected(t *testing.T) {
-	dir, _ := certFixture(t, "node-a")
+// rewriteNodeCert re-issues the node certificate in dir with the given NotAfter,
+// signed by the CA in dir and over the same node key, so the only thing that
+// differs is the date.
+func rewriteNodeCert(t *testing.T, dir string, notAfter time.Time) {
+	t.Helper()
 
-	t.Run("valid today", func(t *testing.T) {
-		if reason := certsUnusable(dir, "node-a", time.Now()); reason != "" {
-			t.Errorf("fresh certificates read as unusable: %s", reason)
-		}
-	})
+	caCert, reason := loadCert(filepath.Join(dir, "ca.crt"), "CA certificate")
+	if reason != "" {
+		t.Fatal(reason)
+	}
+	caKey, reason := loadKey(filepath.Join(dir, "ca.key"), "CA key")
+	if reason != "" {
+		t.Fatal(reason)
+	}
+	nodeCert, reason := loadCert(filepath.Join(dir, "pulseha.crt"), "node certificate")
+	if reason != "" {
+		t.Fatal(reason)
+	}
+	nodeKey, reason := loadKey(filepath.Join(dir, "pulseha.key"), "node key")
+	if reason != "" {
+		t.Fatal(reason)
+	}
 
-	t.Run("inside the renewal window", func(t *testing.T) {
-		// The node certificate is valid for a year; a day before that is well
-		// inside the 30-day window.
-		soon := time.Now().AddDate(1, 0, -1)
-		reason := certsUnusable(dir, "node-a", soon)
-		if !strings.Contains(reason, "renewal window") {
-			t.Errorf("reason = %q, want the renewal window", reason)
-		}
-	})
-
-	t.Run("after expiry", func(t *testing.T) {
-		later := time.Now().AddDate(1, 0, 1)
-		reason := certsUnusable(dir, "node-a", later)
-		if !strings.Contains(reason, "expired") {
-			t.Errorf("reason = %q, want an expiry", reason)
-		}
-	})
+	tmpl := *nodeCert
+	tmpl.NotBefore = notAfter.AddDate(-1, 0, 0)
+	tmpl.NotAfter = notAfter
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, caCert, &nodeKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("re-issue: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(filepath.Join(dir, "pulseha.crt"), pemBytes, 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
 }
