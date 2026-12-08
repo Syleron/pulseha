@@ -2134,6 +2134,20 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 		return membershipUnverified, StatusUnknown
 	}
 
+	// A peer echoing the token this node has just retired is a member that has
+	// not yet received the rotation, not a node from another cluster (END-3614).
+	// It refuses our request because our token is newer than its own, so this
+	// comes before the refusal is read as a rejection: a rejection latches, and
+	// for long enough with a slow hcs_interval to fail the peer over. Unverified
+	// instead, which holds it Unknown and retries next cycle -- by when the
+	// broadcast carrying the new token has normally landed.
+	if localToken != "" && resp.ClusterToken != "" && resp.ClusterToken != localToken &&
+		h.members.IsRetiredClusterToken(resp.ClusterToken, time.Now()) {
+		h.logger.Infof("checkClusterMembership: %s still holds the cluster token this node replaced; "+
+			"waiting for the new one to reach it", member.Hostname)
+		return membershipUnverified, StatusUnknown
+	}
+
 	if !resp.Success {
 		// Rejected: the peer answered and does not have us in its memberlist,
 		// which on an appliance whose node id is re-minted by `lbcli setup` is a

@@ -22,8 +22,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"crypto/tls"
+
+	"github.com/google/uuid"
 
 	"github.com/syleron/pulseha/internal/client"
 
@@ -124,9 +127,19 @@ func nodeLabel(id string, n *config.Node) string {
 //     tlsPreconditionsMet and is the one check that matters;
 //  3. write and stamp it, so what the peers are handed is the real config;
 //  4. push it to every peer over a connection opened explicitly in clear;
-//  5. reconfigure this node, which rebinds its listener on the new terms.
+//  5. reconfigure this node, which rebinds its listener on the new terms;
+//  6. going to `required`, rotate the cluster token (END-3614).
 //
-// Step 5 is last on purpose. This node rebinding first would take its own
+// Step 6 exists because the token crossed the wire in clear for as long as the
+// cluster was permissive -- in every join, health check and config sync -- so
+// the token the cluster is about to rely on is one anybody on the path may
+// hold. It comes after 4 and 5 and never before: the push in step 4 is
+// plaintext and carries the whole config, so a token minted earlier would
+// travel in clear with it and be compromised on arrival. Minted afterwards, it
+// reaches the peers by the broadcaster, which dials on the cluster's terms --
+// which are now TLS.
+//
+// Step 5 is last of the switch itself on purpose. This node rebinding first would take its own
 // listener off plaintext while every peer was still speaking it, and it would do
 // so before the change that tells them otherwise had left the building.
 //
@@ -246,10 +259,31 @@ func (s *Server) applyTLSMode(value string) *rpc.UpdateConfigResponse {
 	// Now this node, last. Its listener rebinds on the new terms and its dials
 	// start offering them, which is what the peers above have just been told to
 	// do for themselves.
-	if err := s.Reconfigure(); err != nil {
-		s.logger.Error("Failed to apply the new TLS mode locally", "error", err)
+	reconfigureErr := s.Reconfigure()
+
+	// The token, once the switch is behind it (step 6). Rotated even when this
+	// node failed to reconfigure: the old token was exposed either way, and the
+	// broadcast that carries the new one dials on the config's terms, not on
+	// this node's listener.
+	var rotateErr error
+	if value == config.TLSModeRequired {
+		rotateErr = s.rotateClusterToken()
+		if rotateErr != nil {
+			s.logger.Error("Cluster TLS is required but the cluster token could not be rotated",
+				"error", rotateErr)
+		}
+	}
+	rotationNote := ""
+	if rotateErr != nil {
+		rotationNote = fmt.Sprintf("; the cluster token could NOT be rotated (%v), and it was "+
+			"sent in plaintext while the cluster was permissive -- regenerate it with "+
+			"`pulsectl cluster token --regenerate`", rotateErr)
+	}
+
+	if reconfigureErr != nil {
+		s.logger.Error("Failed to apply the new TLS mode locally", "error", reconfigureErr)
 		return refuse("tls_mode %s was recorded and sent to the peers but this node could not "+
-			"apply it: %v", value, err)
+			"apply it: %v%s", value, reconfigureErr, rotationNote)
 	}
 
 	if len(undelivered) > 0 {
@@ -266,13 +300,59 @@ func (s *Server) applyTLSMode(value string) *rpc.UpdateConfigResponse {
 		return &rpc.UpdateConfigResponse{
 			Success: true,
 			Message: fmt.Sprintf("%s, except %s — %s did not accept the change and will be "+
-				"unreachable until it does; check it before relying on this cluster",
+				"unreachable until it does; check it before relying on this cluster%s",
 				configScopeClusterMessage, strings.Join(undelivered, ", "),
-				pluralNodes(len(undelivered))),
+				pluralNodes(len(undelivered)), rotationNote),
 		}
 	}
 
-	return &rpc.UpdateConfigResponse{Success: true, Message: configScopeClusterMessage}
+	return &rpc.UpdateConfigResponse{Success: true, Message: configScopeClusterMessage + rotationNote}
+}
+
+// rotateClusterToken replaces the cluster token with a new one and hands it to
+// the broadcaster, which is the only way it leaves this node.
+//
+// Called by applyTLSMode after a switch to `required` has reached the peers and
+// this node, and only then; see step 6 there for why the order is the security
+// property. The broadcaster dials through dialPeer on the terms the config is
+// on, so the new token travels over TLS or not at all -- a peer that missed the
+// switch is still serving plaintext, refuses the TLS dial, and does not receive
+// it until an operator brings it onto the cluster's terms.
+//
+// The old token is retired rather than forgotten. For the moment the broadcast
+// takes to land, peers still hold it, and a health check reads a token mismatch
+// as a different cluster; see membership.RetiredClusterTokenGrace. Retired
+// before the new one is written, so there is no instant at which this node
+// answers a peer on the old token as a stranger.
+func (s *Server) rotateClusterToken() error {
+	newToken := uuid.New().String()
+
+	s.Lock()
+	defer s.Unlock()
+
+	old := s.config.Pulse.ClusterToken
+	s.retireClusterToken(old)
+	if err := s.config.UpdateValue("cluster_token", newToken); err != nil {
+		return err
+	}
+	s.markConfigDirty()
+	// The fingerprint and never the token, as at every other place a token is
+	// logged (#113). The old one is named so an operator can tell from the
+	// journal which token a failed join was carrying.
+	s.logger.Info("Rotated the cluster token now that the cluster requires TLS; "+
+		"nodes joining from now on need the new one (`pulsectl cluster token`)",
+		"old", tokenFingerprint(old), "new", tokenFingerprint(newToken))
+	return nil
+}
+
+// retireClusterToken records that this node has stopped using token. A peer
+// still presenting it for the grace period is read as one the change has not
+// reached yet, by the health check and nothing else.
+func (s *Server) retireClusterToken(token string) {
+	if token == "" || s.memberList == nil {
+		return
+	}
+	s.memberList.RetireClusterToken(token, time.Now().Add(membership.RetiredClusterTokenGrace))
 }
 
 // memberStatuses is what every node in the member list currently claims about
