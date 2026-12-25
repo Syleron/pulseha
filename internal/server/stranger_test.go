@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -303,5 +304,66 @@ func TestOnlyAConfigFromAnotherClusterIsRefused(t *testing.T) {
 				t.Errorf("configFromAnotherCluster = %v, want %v", got, tc.foreign)
 			}
 		})
+	}
+}
+
+// Found on three lab nodes. The address probe takes about a second and elections
+// run every second, so a second promotion can be probing while the first one's
+// target takes the addresses.
+//
+// newOverlappingPromotion is that second promotion, on node "a" with "c" reset:
+// during its probe, onProbe makes the first one land.
+func newOverlappingPromotion(t *testing.T, onProbe func(s *Server) (holder string, held bool)) *Server {
+	t.Helper()
+	t.Setenv("PULSEHA_TEST", "true")
+	prev := config.CONFIG_LOCATION
+	config.CONFIG_LOCATION = filepath.Join(t.TempDir(), "config.json")
+	t.Cleanup(func() { config.CONFIG_LOCATION = prev })
+
+	s := newVotingServer(t, "a")
+	s.config.Pulse.Mode = "active-passive"
+	s.config.Groups["group"] = []string{"10.0.0.1/32"}
+	s.config.Nodes["a"].IPGroups = map[string][]string{"eth-none": {"group"}}
+	putResetNodeAt(t, s, "c", "c-reset", resetPlaintext)
+	s.memberList.GetMemberByID("c").SetStatus(membership.StatusUnknown)
+	s.probeAddedIP = func(string, string) (string, bool, error) {
+		holder, held := onProbe(s)
+		return holder, held, nil
+	}
+	return s
+}
+
+// The address is held because the cluster's own new Active holds it. Broadcasting
+// the states from before that, at a fresh epoch, demoted the node that had just
+// been promoted and dropped the addresses it had just brought up.
+func TestAPromotionRefusedByTheProbeDoesNotUndoAnotherThatLanded(t *testing.T) {
+	s := newOverlappingPromotion(t, func(s *Server) (string, bool) {
+		s.memberList.GetMemberByID("b").SetStatus(membership.StatusActive)
+		return "02:42:ac:11:00:03", true
+	})
+	before := s.GetClusterEpoch()
+
+	s.performPromotionAsync("a", nil, false)
+
+	if got := s.memberList.GetMemberByID("b").GetStatus(); got != membership.StatusActive {
+		t.Errorf("the node promoted meanwhile is %v here, want Active", got)
+	}
+	if after := s.GetClusterEpoch(); after != before {
+		t.Errorf("cluster epoch %d -> %d: the refused promotion broadcast over the one that landed", before, after)
+	}
+}
+
+// The probe can also finish just before the other promotion places its first
+// address, in which case it finds nothing and only the member's status says so.
+func TestAPromotionStandsDownIfAnotherLandedWhileItWasProbing(t *testing.T) {
+	s := newOverlappingPromotion(t, func(s *Server) (string, bool) {
+		s.memberList.GetMemberByID("b").SetStatus(membership.StatusActive)
+		return "", false
+	})
+
+	s.performPromotionAsync("a", nil, false)
+
+	if got := s.memberList.GetMemberByID("a").GetStatus(); got == membership.StatusActive {
+		t.Error("promoted itself although another member had become Active")
 	}
 }

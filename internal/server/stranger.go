@@ -43,6 +43,9 @@ import (
 // asking in turn would hold a 200-address group dark for over three minutes.
 const addressProbeWorkers = 32
 
+// errFloatingIPAnswered is clusterAddressHeldElsewhere's positive answer.
+var errFloatingIPAnswered = errors.New("a floating IP is still answered for")
+
 // strangerAt reports why the daemon answering at member id's address is not that
 // member but a node from another cluster, or nil when that is not established.
 //
@@ -199,8 +202,7 @@ func (s *Server) clusterAddressHeldElsewhere(ctx context.Context) error {
 				case err != nil:
 					unknown, lastErr = unknown+1, err
 				case held && found == nil:
-					found = fmt.Errorf("floating IP %s is still answered for on %s by %s",
-						t.ip, t.iface, holder)
+					found = fmt.Errorf("%w: %s on %s by %s", errFloatingIPAnswered, t.ip, t.iface, holder)
 					stop()
 				}
 				mu.Unlock()

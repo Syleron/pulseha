@@ -2272,6 +2272,18 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				provablyDown = false
 			}
 
+			// Silent, unlike the abort below. Whoever answers for the address may be this
+			// cluster's own new Active: the probe takes about a second and elections run every
+			// second, so another promotion can land while this one is asking. Restoring the
+			// states from before that and broadcasting them demoted the node that had just been
+			// promoted. Nothing has been changed or broadcast on this path, so there is nothing
+			// to undo.
+			if errors.Is(err, errFloatingIPAnswered) {
+				s.logger.Error("PROMOTE_ASYNC: Aborting promotion - another host answers for a floating IP",
+					"unconfirmed_node", id, "target", targetNodeID, "error", err)
+				return
+			}
+
 			// A transport failure is evidence of unreachability only. A reachable
 			// but wedged peer blocks takeover even when a majority is available.
 			stillAlive := !provablyDown
@@ -2300,6 +2312,18 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				"error", err)
 			if mm := s.memberList.GetMemberByID(id); mm != nil {
 				mm.MarkUnreachable()
+			}
+		}
+
+		// Confirming takes seconds, and this promotion was decided on there being no Active. If
+		// one has appeared since, the election it came from is over.
+		if !forceDemote {
+			for id, m := range s.memberList.MembersSnapshot() {
+				if m.GetStatus() == membership.StatusActive {
+					s.logger.Info("PROMOTE_ASYNC: Standing down - a member became Active while this promotion was being confirmed",
+						"active_node", id, "target", targetNodeID)
+					return
+				}
 			}
 		}
 	}
