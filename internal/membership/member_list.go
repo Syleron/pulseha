@@ -635,6 +635,18 @@ func (m *MemberList) RemoveMember(id string) error {
 	return fmt.Errorf("member with ID or hostname %s not found", id)
 }
 
+// ForgetMember drops a member without moving its addresses.
+//
+// For an id that is out of date rather than a node that is gone: the machine
+// rejoined under another id, or the config names it twice. RemoveMember would
+// treat its last known addresses as failed and hand them to whoever is available,
+// making that node Active with no vote.
+func (m *MemberList) ForgetMember(id string) {
+	m.Lock()
+	defer m.Unlock()
+	delete(m.Members, id)
+}
+
 // GetMemberByIdentifier returns a member by either node ID or hostname
 func (m *MemberList) GetMemberByIdentifier(identifier string) *Member {
 	m.RLock()

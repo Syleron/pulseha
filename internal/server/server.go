@@ -932,7 +932,7 @@ func (s *Server) loadInitialMembers(cfg *config.Config) error {
 		for _, id := range duplicates {
 			s.logger.Warn("Removing duplicate node", "duplicate_id", id, "hostname", cfg.Nodes[id].Hostname)
 			delete(cfg.Nodes, id)
-			_ = s.memberList.RemoveMember(id)
+			s.memberList.ForgetMember(id)
 		}
 		_ = cfg.Save()
 	}
@@ -1267,7 +1267,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 				s.logger.Warn("Join detected duplicate node entry; replacing existing entry", "existing_id", existingID, "hostname", existing.Hostname, "ip", existing.IP, "port", existing.Port, "new_id", nodeID)
 				delete(s.config.Nodes, existingID)
 				// Also remove from member list to avoid stale member
-				_ = s.memberList.RemoveMember(existingID)
+				s.memberList.ForgetMember(existingID)
 			}
 		}
 	}
@@ -5731,6 +5731,8 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			}, nil
 		}
 
+		reassertOwnID := false
+		var superseded []string
 		// Preserve the local node identity from our existing configuration to avoid adopting remote LocalNode
 		prevLocalID := cur.Pulse.LocalNode
 		if prevLocalID != "" && newConfig.Pulse.LocalNode != prevLocalID {
@@ -5745,6 +5747,25 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					// Shallow copy to avoid aliasing
 					copied := *existing
 					newConfig.Nodes[prevLocalID] = &copied
+
+					// The sender may not have heard that this node rejoined, and
+					// names it by the id it had before. Left there, every member
+					// goes back to the old id while this node keeps its own, and
+					// no vote between them can pass. Only this node knows its id
+					// for certain, so it corrects the config and publishes that:
+					// see reassertOwnID below.
+					//
+					// Only for its own address and port, which no other running
+					// machine can have. A node that was removed is not named at
+					// all and must not put itself back, and two machines sharing a
+					// hostname would each go on correcting the other.
+					for id, node := range newConfig.Nodes {
+						if id != prevLocalID && node != nil && sameEndpoint(existing, node) {
+							delete(newConfig.Nodes, id)
+							superseded = append(superseded, id)
+							reassertOwnID = true
+						}
+					}
 				}
 			}
 		}
@@ -5908,7 +5929,6 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// entry carries none at all — same nil-versus-empty rule as the groups
 		// above, for the same reason.
 		localNodeID, _ := s.config.GetLocalNodeUUID()
-		var superseded []string
 		for nodeID, existing := range s.config.Nodes {
 			if existing == nil {
 				continue
@@ -6021,9 +6041,15 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// once in turn), and each node's value only has to travel once. An empty
 		// local certificate is not re-published — that would wipe the cluster's
 		// copy for a node that simply has not published yet.
+		if reassertOwnID {
+			s.logger.Info("CONFIG_SYNC: publishing this node's id, which the adopted config named by an old one",
+				"sender", senderID, "old_ids", superseded, "adopted_version", incomingStamp.version)
+		}
 		if reassertOwnCert {
 			s.logger.Info("CONFIG_SYNC: publishing this node's certificate, which the adopted config did not carry",
 				"sender", senderID, "adopted_version", incomingStamp.version, "adopted_origin", incomingStamp.origin)
+		}
+		if reassertOwnID || reassertOwnCert {
 			s.markConfigDirty()
 		}
 
@@ -6057,7 +6083,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		s.logger.Debug("CONFIG_SYNC: Updating member list with new config")
 		s.memberList.UpdateConfig(installed)
 		for _, id := range superseded {
-			_ = s.memberList.RemoveMember(id)
+			s.memberList.ForgetMember(id)
 		}
 
 		s.logger.Debug("CONFIG_SYNC: Loading initial members")

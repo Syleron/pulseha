@@ -102,7 +102,8 @@ func (s *Server) loadVotesLocked(cfg *config.Config) error {
 
 // persistVotesLocked uses a same-directory replacement and syncs both the
 // contents and rename. Any ambiguous failure disables voting under
-// this identity until restart.
+// this identity until its file is read again: at a restart, or if the node takes
+// another id and later returns to this one.
 func (s *Server) persistVotesLocked() (err error) {
 	defer func() {
 		if err != nil {
