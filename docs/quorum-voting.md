@@ -21,6 +21,16 @@ phase and honor caller cancellation. A peer that answers TCP must provide an
 identified, matching-cluster Passive or Maintenance health reply; Active,
 Unknown, legacy replies and a wedged RPC refuse the vote. Failed TCP probes do
 not erase direct Active evidence retained for the configured failover grace.
+
+The exception is a machine that was reset, or whose address was reused, and now
+runs another cluster at a member's address. It counts as a failed probe once it is
+shown not to be the member: it refuses as a different node id in a different
+cluster, or holds a certificate no member has. A mismatch alone is not enough,
+because a member that missed a token rotation refuses the same way. The promoting
+node then asks its segment (ARP) whether any host still answers for the floating
+IPs, and does not promote if one does, unless forced. A two-node cluster whose
+peer has a new certificate promotes without asking. An address that cannot be
+asked about, including any IPv6 address, does not hold the promotion and is logged.
 These are local observations, independent of the proposer's gossip.
 
 An IP-redistribution proposal carries

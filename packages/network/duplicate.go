@@ -138,9 +138,11 @@ func ProbeAddress(iface, ip string) (holder string, held bool, err error) {
 // re-announces on the real owner's behalf and neighbours keep this node's MAC
 // until their entries age out.
 //
-// Not for failover. A node taking over an address expects its previous holder to
+// Not for an ordinary failover. A node taking over an address expects its previous holder to
 // be answering for it until the announcement lands, and a probe there would
-// delay or refuse the very transfer the cluster exists to make.
+// delay or refuse the very transfer the cluster exists to make. The exception is
+// a failover past a machine that is no longer a member, which nobody can tell to
+// let go (see the server's clusterAddressHeldElsewhere).
 //
 // held=false with a nil error also covers the cases where there is nothing to
 // ask: an IPv6 address, an interface that does not exist, an address this node

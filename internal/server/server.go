@@ -2272,16 +2272,26 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				provablyDown = false
 			}
 
-			// Silent, unlike the abort below. Whoever answers for the address may be this
-			// cluster's own new Active: the probe takes about a second and elections run every
-			// second, so another promotion can land while this one is asking. Restoring the
-			// states from before that and broadcasting them demoted the node that had just been
-			// promoted. Nothing has been changed or broadcast on this path, so there is nothing
+			// A forced promotion goes on. The operator has asked for this node whatever is in the
+			// way, the machine answering is not a member anyone can demote, and an incumbent may
+			// already have been demoted above: stopping here would leave the group with no Active
+			// at all, and say so only in this log.
+			//
+			// Otherwise stop, and silently, unlike the abort below. Whoever answers for the address
+			// may be this cluster's own new Active: the probe takes about a second and elections
+			// run every second, so another promotion can land while this one is asking. Restoring
+			// the states from before that and broadcasting them demoted the node that had just been
+			// promoted. An unforced promotion has demoted nobody on this path, so there is nothing
 			// to undo.
 			if errors.Is(err, errFloatingIPAnswered) {
-				s.logger.Error("PROMOTE_ASYNC: Aborting promotion - another host answers for a floating IP",
+				if !forceDemote {
+					s.logger.Error("PROMOTE_ASYNC: Aborting promotion - another host answers for a floating IP",
+						"unconfirmed_node", id, "target", targetNodeID, "error", err)
+					return
+				}
+				s.logger.Warn("PROMOTE_ASYNC: Forced promotion although another host answers for a floating IP; both may now hold it",
 					"unconfirmed_node", id, "target", targetNodeID, "error", err)
-				return
+				provablyDown = true
 			}
 
 			// A transport failure is evidence of unreachability only. A reachable

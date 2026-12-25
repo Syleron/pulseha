@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,23 +157,40 @@ func noteUnnamedCertificate(creds *tls.Config) *atomic.Bool {
 // network.AddressHeldElsewhere). A stranger is different, because the machine is
 // up and nobody can order it to let go.
 //
-// Only a positive answer counts. A probe that fails, or that runs out of ctx, is
-// logged and does not hold the promotion: with arping missing it would otherwise
-// leave the group dark for good, which is the worse of the two (ADR-0002).
+// Only a positive answer counts. An address that could not be asked about does
+// not hold the promotion: with arping missing it would otherwise leave the group
+// dark for good, which is the worse of the two (ADR-0002). It is logged, whatever
+// the reason: the probe failed, ctx ran out, the interface is not here, the
+// address is IPv6, which arping cannot ask about, or this node carries none of the
+// group it is promoting somebody for.
 func (s *Server) clusterAddressHeldElsewhere(ctx context.Context) error {
 	check := s.probeAddedIP
 	if check == nil {
-		check = network.AddressHeldElsewhere
+		check = func(iface, ip string) (string, bool, error) {
+			// AddressHeldElsewhere reads this as "nothing to ask" and says free.
+			if exists, _ := network.InterfaceExist(iface); !exists {
+				return "", false, fmt.Errorf("no interface %s on this node", iface)
+			}
+			return network.AddressHeldElsewhere(iface, ip)
+		}
 	}
 
 	type target struct{ iface, ip string }
 	var targets []target
+	configured, ipv6 := 0, 0
 	s.RLock()
+	for _, ips := range s.config.Groups {
+		configured += len(ips)
+	}
 	if local := s.config.Nodes[s.config.Pulse.LocalNode]; local != nil {
 		for iface, groups := range local.IPGroups {
 			for _, group := range groups {
 				for _, ip := range s.config.Groups[group] {
 					address, _, _ := strings.Cut(ip, "/")
+					if parsed := net.ParseIP(address); parsed != nil && parsed.To4() == nil {
+						ipv6++
+						continue
+					}
 					targets = append(targets, target{iface, address})
 				}
 			}
@@ -222,9 +240,11 @@ feed:
 	close(queue)
 	wg.Wait()
 
-	if found == nil && (unknown > 0 || asked < len(targets)) {
-		s.logger.Warn("Could not check every floating IP for another holder before promoting",
-			"addresses", len(targets), "not_asked", len(targets)-asked, "failed", unknown, "error", lastErr)
+	nothingCarried := configured > 0 && len(targets)+ipv6 == 0
+	if found == nil && (unknown > 0 || asked < len(targets) || ipv6 > 0 || nothingCarried) {
+		s.logger.Warn("Could not check every floating IP for another holder before promoting; one may end up on two hosts",
+			"configured", configured, "carried_here", len(targets)+ipv6, "not_asked", len(targets)-asked,
+			"ipv6", ipv6, "failed", unknown, "error", lastErr)
 	}
 	return found
 }

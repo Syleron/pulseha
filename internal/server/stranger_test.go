@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -366,4 +367,131 @@ func TestAPromotionStandsDownIfAnotherLandedWhileItWasProbing(t *testing.T) {
 	if got := s.memberList.GetMemberByID("a").GetStatus(); got == membership.StatusActive {
 		t.Error("promoted itself although another member had become Active")
 	}
+}
+
+// The refusal itself, with nobody else Active to explain the address being held:
+// the reset machine still carries it, so promoting would put it on two hosts.
+func TestAPromotionStopsAtAnAddressTheResetMachineStillHolds(t *testing.T) {
+	held := func(string, string) (string, bool, error) { return "02:42:ac:11:00:02", true, nil }
+	for name, kind := range resetKinds {
+		t.Run("three nodes/"+name, func(t *testing.T) {
+			s := newOverlappingPromotion(t, nil)
+			putResetNodeAt(t, s, "c", "c-reset", kind)
+			s.probeAddedIP = held
+
+			s.performPromotionAsync("a", nil, false)
+
+			if got := s.memberList.GetMemberByID("a").GetStatus(); got == membership.StatusActive {
+				t.Error("promoted over an address another host answers for")
+			}
+		})
+		if kind == resetNewCertificate {
+			continue // TestATwoNodeSurvivorOfAReimagedPeerIsNotHeldUpByTheProbe
+		}
+		t.Run("two nodes/"+name, func(t *testing.T) {
+			s, _ := newSelfPromotionServer(t, rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE)
+			s.config.Groups["group"] = []string{"10.0.0.1/32"}
+			s.config.Nodes[selfPromoteLocal].IPGroups = map[string][]string{"eth-none": {"group"}}
+			putResetNodeAt(t, s, selfPromotePeer, "node-a-reset", kind)
+			s.probeAddedIP = held
+
+			s.performPromotionAsync(selfPromoteLocal, nil, false)
+
+			if got := s.memberList.GetMemberByID(selfPromoteLocal).GetStatus(); got == membership.StatusActive {
+				t.Error("promoted over an address another host answers for")
+			}
+		})
+	}
+}
+
+// An operator's force is for exactly this. It also must not stop half way: "b" is
+// the real Active, not yet known here, and may be demoted before the reset
+// machine is reached. Map order decides which comes first, so this repeats.
+func TestAForcedPromotionPastAHeldAddressDoesNotLeaveNobodyActive(t *testing.T) {
+	for name, kind := range resetKinds {
+		t.Run(name, func(t *testing.T) {
+			for i := range 6 {
+				s := newOverlappingPromotion(t, nil)
+				putResetNodeAt(t, s, "c", "c-reset", kind)
+				s.probeAddedIP = func(string, string) (string, bool, error) { return "02:42:ac:11:00:02", true, nil }
+				if kind == resetPlaintext {
+					active := &incumbentPeer{id: "b", token: "vote-test-secret", role: rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE}
+					setVoterAddress(t, s, "b", serveVoter(t, active))
+					s.memberList.GetMemberByID("b").SetStatus(membership.StatusUnknown)
+				}
+
+				s.performPromotionAsync("a", nil, true)
+
+				if got := s.memberList.GetMemberByID("a").GetStatus(); got != membership.StatusActive {
+					t.Fatalf("run %d: local status = %v, want Active", i, got)
+				}
+			}
+		})
+	}
+}
+
+// What a refusal must carry before it says anything about who is there.
+func TestARefusalThatDoesNotIdentifyAStrangerProvesNothing(t *testing.T) {
+	s := newVotingServer(t, "b")
+	s.memberList.RetireClusterToken("just-retired", time.Now().Add(time.Hour))
+	for name, reply := range map[string]*rpc.HealthCheckResponse{
+		"a build that sends no node id":        {ClusterToken: "other"},
+		"a token this cluster just retired":    {ClusterToken: "just-retired", NodeId: "c2"},
+		"this cluster's own token":             {ClusterToken: s.config.Pulse.ClusterToken, NodeId: "c2"},
+		"no token":                             {NodeId: "c2"},
+		"the member, on a token it rotated to": {ClusterToken: "other", NodeId: "c"},
+	} {
+		if why := s.strangerAt(s.config, "c", reply, nil, nil); why != nil {
+			t.Errorf("%s: taken for a stranger: %v", name, why)
+		}
+	}
+	if s.strangerAt(s.config, "c", &rpc.HealthCheckResponse{ClusterToken: "other", NodeId: "c2"}, nil, nil) == nil {
+		t.Error("the control was not taken for a stranger")
+	}
+}
+
+// An address nobody could ask about does not hold the promotion, but the
+// operator is told that it was not checked.
+func TestAddressesThatCannotBeCheckedAreLogged(t *testing.T) {
+	free := func(string, string) (string, bool, error) { return "", false, nil }
+	for _, tc := range []struct {
+		name     string
+		ips      []string
+		ipGroups map[string][]string
+		probe    func(string, string) (string, bool, error)
+		warned   bool
+	}{
+		{"all checked", []string{"10.0.0.1/24"}, map[string][]string{"eth0": {"group"}}, free, false},
+		{"IPv6", []string{"10.0.0.1/24", "2001:db8::1/64"}, map[string][]string{"eth0": {"group"}}, free, true},
+		{"group not carried here", []string{"10.0.0.1/24"}, nil, free, true},
+		{"no such interface", []string{"10.0.0.1/24"}, map[string][]string{"eth-none": {"group"}}, nil, true},
+		{"nothing configured", nil, nil, free, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newVotingServer(t, "a")
+			var out bytes.Buffer
+			s.logger = log.New(&out)
+			s.config.Groups = map[string][]string{"group": tc.ips}
+			s.config.Nodes["a"].IPGroups = tc.ipGroups
+			s.probeAddedIP = tc.probe
+
+			if err := s.clusterAddressHeldElsewhere(context.Background()); err != nil {
+				t.Fatalf("held = %v, want the promotion to go on", err)
+			}
+			if warned := bytes.Contains(out.Bytes(), []byte("Could not check every floating IP")); warned != tc.warned {
+				t.Errorf("warned = %v, want %v: %s", warned, tc.warned, out.String())
+			}
+		})
+	}
+
+	t.Run("time ran out", func(t *testing.T) {
+		s := newVotingServer(t, "a")
+		s.config.Nodes["a"].IPGroups = map[string][]string{"eth0": {"group"}}
+		s.probeAddedIP = free
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := s.clusterAddressHeldElsewhere(ctx); err != nil {
+			t.Errorf("held = %v; running out of time is not an answer", err)
+		}
+	})
 }
