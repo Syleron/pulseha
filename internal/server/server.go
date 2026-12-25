@@ -156,6 +156,7 @@ type Server struct {
 	afterPromotionTransfer func()
 
 	voteMu         pulselock.Mutex
+	voteStateID    string // identity the three fields below belong to
 	voteState      *persistentVotes
 	voteStatePath  string
 	voteStateErr   error
@@ -926,51 +927,14 @@ func (s *Server) loadInitialMembers(cfg *config.Config) error {
 	s.logger.Debug("Nodes section found in config")
 
 	// Deduplicate nodes by hostname and IP:Port to avoid duplicate members lingering after joins
-	{
-		localID, _ := cfg.GetLocalNodeUUID()
-		seenByHost := make(map[string]string)
-		seenByEP := make(map[string]string)
-		var toDelete []string
-		for id, n := range cfg.Nodes {
-			if n == nil {
-				continue
-			}
-			// Prefer non-placeholder IDs over placeholder 'peer'
-			isPlaceholder := id == "peer" || id == "" || id == n.Hostname
-			ep := fmt.Sprintf("%s:%s", utils.FormatIPv6(n.IP), n.Port)
-			if prev, ok := seenByHost[n.Hostname]; ok && prev != id {
-				// Decide which to delete: drop placeholder or non-local duplicate
-				if isPlaceholder || id != localID {
-					toDelete = append(toDelete, id)
-					s.logger.Warn("Removing duplicate node by hostname", "hostname", n.Hostname, "duplicate_id", id, "kept_id", prev)
-				} else {
-					toDelete = append(toDelete, prev)
-					s.logger.Warn("Removing duplicate node by hostname", "hostname", n.Hostname, "duplicate_id", prev, "kept_id", id)
-					seenByHost[n.Hostname] = id
-				}
-			} else {
-				seenByHost[n.Hostname] = id
-			}
-			if prev, ok := seenByEP[ep]; ok && prev != id {
-				if isPlaceholder || id != localID {
-					toDelete = append(toDelete, id)
-					s.logger.Warn("Removing duplicate node by endpoint", "endpoint", ep, "duplicate_id", id, "kept_id", prev)
-				} else {
-					toDelete = append(toDelete, prev)
-					s.logger.Warn("Removing duplicate node by endpoint", "endpoint", ep, "duplicate_id", prev, "kept_id", id)
-					seenByEP[ep] = id
-				}
-			} else {
-				seenByEP[ep] = id
-			}
+	localID, _ := cfg.GetLocalNodeUUID()
+	if duplicates := duplicateNodes(cfg.Nodes, localID); len(duplicates) > 0 {
+		for _, id := range duplicates {
+			s.logger.Warn("Removing duplicate node", "duplicate_id", id, "hostname", cfg.Nodes[id].Hostname)
+			delete(cfg.Nodes, id)
+			_ = s.memberList.RemoveMember(id)
 		}
-		if len(toDelete) > 0 {
-			for _, id := range toDelete {
-				delete(cfg.Nodes, id)
-				_ = s.memberList.RemoveMember(id)
-			}
-			_ = cfg.Save()
-		}
+		_ = cfg.Save()
 	}
 
 	nodeCount := len(cfg.Nodes)
@@ -5944,12 +5908,23 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// entry carries none at all — same nil-versus-empty rule as the groups
 		// above, for the same reason.
 		localNodeID, _ := s.config.GetLocalNodeUUID()
+		var superseded []string
 		for nodeID, existing := range s.config.Nodes {
 			if existing == nil {
 				continue
 			}
 			nIncoming, ok := newConfig.Nodes[nodeID]
 			if !ok || nIncoming == nil {
+				// The same machine under another id left and joined again. Keeping
+				// the old id too left the choice to loadInitialMembers, which cannot
+				// tell which is current, and a member that kept the old one disagreed
+				// with the rest about who may vote.
+				if newID := replacementFor(existing, newConfig.Nodes); newID != "" {
+					s.logger.Info("CONFIG_SYNC: node rejoined under a new id, dropping the old one",
+						"hostname", existing.Hostname, "old_id", nodeID, "new_id", newID)
+					superseded = append(superseded, nodeID)
+					continue
+				}
 				// Keep existing node entirely if absent
 				copied := *existing
 				if copied.IPGroups != nil {
@@ -6081,6 +6056,9 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// Immediately refresh member list from new configuration so peers become visible
 		s.logger.Debug("CONFIG_SYNC: Updating member list with new config")
 		s.memberList.UpdateConfig(installed)
+		for _, id := range superseded {
+			_ = s.memberList.RemoveMember(id)
+		}
 
 		s.logger.Debug("CONFIG_SYNC: Loading initial members")
 		if err := s.loadInitialMembers(installed); err != nil {
