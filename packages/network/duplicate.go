@@ -47,9 +47,7 @@ var arpReplyMAC = regexp.MustCompile(`\[([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\]
 // duplicateProbeCommand returns the argv that asks iface's segment whether any
 // host answers for ip, and probe=false when there is nothing to ask.
 //
-// IPv4 only. The kernel runs duplicate address detection itself when an IPv6
-// address is added and refuses to use one that fails, so IPv6 has this check
-// already and ARP could not perform it anyway.
+// IPv4 only: ARP cannot ask about an IPv6 address, which solicitNeighbour does.
 //
 // `-D` is the RFC 5227 probe: the sender address is 0.0.0.0, so it works on an
 // interface that holds no address in the subnet, which is the usual state of an
@@ -103,8 +101,15 @@ func interpretDuplicateProbe(output string, exitCode int, runErr error) (holder 
 // "is this address somebody else's".
 func ProbeAddress(iface, ip string) (holder string, held bool, err error) {
 	name, args, probe, err := duplicateProbeCommand(iface, ip)
-	if err != nil || !probe {
+	if err != nil {
 		return "", false, err
+	}
+	if !probe {
+		target, err := parseTargetIP(ip)
+		if err != nil {
+			return "", false, err
+		}
+		return solicitNeighbour(iface, target)
 	}
 	if _, err := requireAnnouncer(name); err != nil {
 		return "", false, err
@@ -145,8 +150,11 @@ func ProbeAddress(iface, ip string) (holder string, held bool, err error) {
 // let go (see the server's clusterAddressHeldElsewhere).
 //
 // held=false with a nil error also covers the cases where there is nothing to
-// ask: an IPv6 address, an interface that does not exist, an address this node
-// already holds.
+// ask: an interface that does not exist, an address this node already holds.
+//
+// The kernel's own duplicate address detection does not replace this for IPv6. It
+// runs only once the address is added, and leaves a node that is Active, or a
+// config that was accepted, with an address it may not use.
 func AddressHeldElsewhere(iface, ip string) (holder string, held bool, err error) {
 	if exists, _ := InterfaceExist(iface); !exists {
 		return "", false, nil

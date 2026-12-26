@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/syleron/pulseha/packages/network"
 	"github.com/syleron/pulseha/rpc"
@@ -70,6 +71,8 @@ func TestDuplicateAddressProbeKernel(t *testing.T) {
 		t.Fatalf("a free address was reported in use by %q", holder)
 	}
 
+	probeIPv6Kernel(t, ours, theirs, strings.ToLower(peer.Attrs().HardwareAddr.String()))
+
 	// Both ends are in this namespace, so the taken address is one this node
 	// holds, and that is not "elsewhere" whatever the wire says.
 	if _, held, err := network.AddressHeldElsewhere(ours, taken+"/24"); err != nil || held {
@@ -98,5 +101,55 @@ func TestDuplicateAddressProbeKernel(t *testing.T) {
 	}
 	if !resp.Success || !slices.Contains(s.config.Groups["group1"], free+"/24") {
 		t.Fatalf("a free address was refused: success=%v message=%q", resp.Success, resp.Message)
+	}
+}
+
+// probeIPv6Kernel is the same question asked with neighbour discovery, from an
+// interface with a link-local address and then from one with no IPv6 address, which
+// is how the appliance's are.
+func probeIPv6Kernel(t *testing.T, ours, theirs, theirMAC string) {
+	t.Helper()
+	const taken, free = "fd00:254:41::1", "fd00:254:41::2"
+	if err := network.BringIPup(theirs, taken+"/64"); err != nil {
+		t.Fatal(err)
+	}
+	link, err := netlink.LinkByName(ours)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, from := range []string{"a link-local address", "no address"} {
+		if from == "no address" {
+			addrs, err := netlink.AddrList(link, netlink.FAMILY_V6)
+			if err != nil || len(addrs) == 0 {
+				t.Fatalf("no link-local address to remove, so the first round did not use one: %v", err)
+			}
+			for _, addr := range addrs {
+				if err := netlink.AddrDel(link, &addr); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// The other end does not answer until the address passes the kernel's own
+		// duplicate detection.
+		var holder string
+		var held bool
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && !held; {
+			if holder, held, err = network.ProbeAddress(ours, taken+"/64"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !held || holder != theirMAC {
+			t.Fatalf("from %s: held=%v by %q, want the other end's MAC %q", from, held, holder, theirMAC)
+		}
+		start := time.Now()
+		if holder, held, err := network.ProbeAddress(ours, free+"/64"); err != nil || held {
+			t.Fatalf("from %s: a free address: holder=%q held=%v err=%v", from, holder, held, err)
+		}
+		if took := time.Since(start); took < 900*time.Millisecond || took > 3*time.Second {
+			t.Errorf("listened for %s, want about a second", took)
+		}
+	}
+	if _, _, err := network.ProbeAddress("lo", free+"/64"); err == nil {
+		t.Error("an interface that cannot ask reported an answer")
 	}
 }
