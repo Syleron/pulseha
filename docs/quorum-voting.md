@@ -27,10 +27,10 @@ runs another cluster at a member's address. It counts as a failed probe once it 
 shown not to be the member: it refuses as a different node id in a different
 cluster, or holds a certificate no member has. A mismatch alone is not enough,
 because a member that missed a token rotation refuses the same way. The promoting
-node then asks its segment (ARP, or neighbour discovery for IPv6) whether any host still answers for the floating
-IPs, and does not promote if one does, unless forced. A two-node cluster whose
-peer has a new certificate promotes without asking. An address that cannot be
-asked about does not hold the promotion and is logged.
+node then asks its segment (ARP, or neighbour discovery for IPv6) whether any host
+still answers for the floating IPs, and does not promote if one does, unless forced.
+A two-node cluster whose peer has a new certificate promotes without asking. An
+address that cannot be asked about does not hold the promotion and is logged.
 These are local observations, independent of the proposer's gossip.
 
 An IP-redistribution proposal carries
@@ -74,9 +74,10 @@ that leaves and joins again under a new id uses that id's own file without a
 restart; the old id's file is kept and applies again if that id returns. The new
 id does not vote in any epoch the machine voted in under an earlier id in the same
 cluster, so one machine cannot be counted twice. A join is refused if an earlier id's
-file cannot be read, and if the join cannot record the bar the node does not vote until
-it restarts, when it is worked out again from the earlier files. An earlier file that
-becomes unreadable after the join is logged and ignored. The
+file cannot be read. If the join cannot record the last epoch voted in, the node does
+not vote until it restarts or joins again, when that epoch is worked out from the
+earlier files. An earlier file that becomes unreadable once a join has started is then
+logged and ignored, so its votes no longer count against the new id after a restart. The
 last voting epoch supplies a restart floor so reboot does not reuse an older
 slot. This is not durable storage for all configuration or applied cluster state.
 

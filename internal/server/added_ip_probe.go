@@ -33,9 +33,9 @@ import (
 //
 // Why only when asked. The answer comes from ARP, or neighbour discovery for
 // IPv6, and that is only evidence of a holder on a segment where hosts answer
-// for themselves. A cloud provider's
-// virtual network answers every request from the fabric, as does a router
-// running proxy ARP for the subnet, and there every address would be refused.
+// for themselves. A cloud provider's virtual network answers every request from
+// the fabric, as does a router running proxy ARP for the subnet, and there every
+// address would be refused.
 // The daemon cannot tell which kind of network it is on. Its caller can, so the
 // caller decides, and a request that does not ask behaves exactly as before.
 //

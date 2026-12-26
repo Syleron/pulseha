@@ -3,15 +3,20 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/charmbracelet/log"
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/rpc"
+	"google.golang.org/grpc"
 )
 
 // rejoinAs is what a leave followed by a join under a new id does to a voter's
@@ -514,6 +519,10 @@ func TestEarlierVotesThatDoNotBindTheNewID(t *testing.T) {
 		if err := s.checkEarlierVotes(); err != nil {
 			t.Fatalf("a join would be refused over an operator's copy: %v", err)
 		}
+		// Not as a file: some filesystems would take it for the real one.
+		if _, ok := votesFileIdentity(votesFile(strings.ToUpper(voteIdentityOf("old")))); ok {
+			t.Fatal("a name in capitals was taken for a vote file")
+		}
 		bad := filepath.Join(dir, votesFile(voteIdentityOf("bad")))
 		if err := os.WriteFile(bad, []byte("broken"), 0600); err != nil {
 			t.Fatal(err)
@@ -640,5 +649,133 @@ func TestANodeThatCannotRecordItsEarlierVotesDoesNotVote(t *testing.T) {
 	s.config.Nodes = config.Nodes
 	if got, err := s.votingEpoch(s.config); err != nil || got != epoch+1 {
 		t.Fatalf("after a restart it votes in epoch %d, want %d (%v)", got, epoch+1, err)
+	}
+}
+
+// clusterMember records the epochs it is told of, and joinTarget is the same member
+// answering a join with the cluster's config.
+type clusterMember struct {
+	rpc.UnimplementedServerServer
+
+	mu       sync.Mutex
+	maxEpoch int64
+}
+
+type joinTarget struct {
+	rpc.UnimplementedCLIServer
+
+	config  []byte
+	joining func()
+}
+
+func (m *joinTarget) Join(_ context.Context, req *rpc.JoinRequest) (*rpc.JoinResponse, error) {
+	m.joining()
+	return &rpc.JoinResponse{Success: true, NodeId: req.NodeId, ClusterConfig: m.config}, nil
+}
+
+func (m *clusterMember) ConfigSync(_ context.Context, req *rpc.ConfigSyncRequest) (*rpc.ConfigSyncResponse, error) {
+	var state struct {
+		Epoch int64 `json:"epoch"`
+	}
+	_ = json.Unmarshal(req.Config, &state)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxEpoch = max(m.maxEpoch, state.Epoch)
+	return &rpc.ConfigSyncResponse{Success: true}, nil
+}
+
+// The whole join, from a machine that voted in epoch 7 as "a".
+func TestJoiningUnderANewIDDoesNotVoteAgain(t *testing.T) {
+	for _, breaks := range []bool{false, true} {
+		t.Run(map[bool]string{false: "recorded", true: "votes break during the join"}[breaks], func(t *testing.T) {
+			t.Setenv("PULSEHA_TEST", "true")
+			dir := t.TempDir()
+			prev := config.CONFIG_LOCATION
+			config.CONFIG_LOCATION = filepath.Join(dir, "config.json")
+			t.Cleanup(func() { config.CONFIG_LOCATION = prev })
+
+			earlier := newVotes(voteIdentityOf("a"))
+			earlier.Epoch, earlier.Electorate = 7, []string{"a", "b", "c"}
+			earlierPath := filepath.Join(dir, votesFile(earlier.Identity))
+			if err := writeVotes(earlierPath, earlier); err != nil {
+				t.Fatal(err)
+			}
+
+			member, target := &clusterMember{}, &joinTarget{joining: func() {
+				if breaks {
+					if err := os.WriteFile(earlierPath, []byte("broken"), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+			}}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := grpc.NewServer()
+			rpc.RegisterServerServer(g, member)
+			rpc.RegisterCLIServer(g, target)
+			_, port, _ := net.SplitHostPort(ln.Addr().String())
+			free, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, bindPort, _ := net.SplitHostPort(free.Addr().String())
+			free.Close()
+
+			joined := newVotingServer(t, "a").config
+			joined.Nodes = map[string]*config.Node{
+				"b": {Hostname: "host-b", IP: "127.0.0.1", Port: port},
+				"c": {Hostname: "host-c", IP: "127.0.0.1", Port: "1"},
+				"z": {Hostname: "host-z", IP: "127.0.0.1", Port: bindPort},
+			}
+			joined.Pulse.LocalNode, joined.Pulse.HealthCheckInterval = "b", 60000
+			joined.Pulse.FailOverInterval, joined.Pulse.FailOverLimit = 60000, 120000
+			if target.config, err = json.Marshal(joined); err != nil {
+				t.Fatal(err)
+			}
+			go g.Serve(ln)
+			t.Cleanup(g.Stop)
+
+			alone := &config.Config{Pulse: joined.Pulse, Groups: map[string][]string{}, Nodes: map[string]*config.Node{}}
+			alone.Pulse.LocalNode = ""
+			logger := log.New(io.Discard)
+			ml := membership.NewMemberList(alone, logger)
+			s := NewServer(alone, logger, ml, membership.NewHealthChecker(ml, logger))
+			s.certDir = t.TempDir()
+			s.voteStatePath = filepath.Join(dir, "votes.json")
+			t.Cleanup(s.Stop)
+
+			resp, err := s.InitiateJoin(context.Background(), &rpc.InitiateJoinRequest{
+				TargetHost: "127.0.0.1", TargetPort: port, BindIp: "127.0.0.1", BindPort: bindPort,
+				NodeId: "z", Token: joined.Pulse.ClusterToken,
+			})
+			if err != nil || !resp.Success {
+				t.Fatalf("join: %v %v", resp, err)
+			}
+			cfg, err := s.voteConfig()
+			if err != nil || cfg.Pulse.LocalNode != "z" || len(cfg.Nodes) != 3 {
+				t.Fatalf("not joined: %+v %v", cfg, err)
+			}
+
+			own, readErr := readVotes(filepath.Join(dir, votesFile(voteIdentityOf("z"))), voteIdentityOf("z"))
+			epoch, voteErr := s.votingEpoch(cfg)
+			if breaks {
+				if !os.IsNotExist(readErr) || voteErr == nil {
+					t.Fatalf("votes in epoch %d with nothing recorded (%+v)", epoch, own)
+				}
+				return
+			}
+			if readErr != nil || own.Epoch != 8 || voteErr != nil || epoch != 9 {
+				t.Fatalf("recorded %+v (%v), votes in epoch %d (%v), want 8 and 9", own, readErr, epoch, voteErr)
+			}
+			// Its peers have to hear of that epoch, or it would refuse theirs. The join
+			// ends by telling them, so the next vote is in the one after.
+			member.mu.Lock()
+			defer member.mu.Unlock()
+			if member.maxEpoch != 8 {
+				t.Fatalf("told its peers of epoch %d, want 8", member.maxEpoch)
+			}
+		})
 	}
 }

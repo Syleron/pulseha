@@ -55,7 +55,7 @@ func votesFile(identity string) string { return "votes-" + identity + ".json" }
 func votesFileIdentity(name string) (identity string, ok bool) {
 	identity = strings.TrimSuffix(strings.TrimPrefix(name, "votes-"), ".json")
 	sum, err := hex.DecodeString(identity)
-	return identity, err == nil && len(sum) == sha256.Size
+	return identity, err == nil && len(sum) == sha256.Size && name == votesFile(hex.EncodeToString(sum))
 }
 
 // loadVotesLocked is lazy so construction of a non-clustered daemon has no
@@ -89,10 +89,7 @@ func (s *Server) loadVotesLocked(cfg *config.Config) error {
 	if s.voteState != nil {
 		return nil
 	}
-	state, err := readVotes(s.voteStatePath, identity)
-	if os.IsNotExist(err) {
-		state, err = newVotes(identity), nil
-	}
+	state, err := readOrStartVotes(s.voteStatePath, identity)
 	if err != nil {
 		s.voteStateErr = err
 		return err
@@ -114,6 +111,15 @@ func (s *Server) loadVotesLocked(cfg *config.Config) error {
 
 func newVotes(identity string) *persistentVotes {
 	return &persistentVotes{Version: 1, Identity: identity, Slots: map[string]acceptedVote{}}
+}
+
+// readOrStartVotes is readVotes, for an identity that may not have voted yet.
+func readOrStartVotes(path, identity string) (*persistentVotes, error) {
+	state, err := readVotes(path, identity)
+	if os.IsNotExist(err) {
+		return newVotes(identity), nil
+	}
+	return state, err
 }
 
 func readVotes(path, identity string) (*persistentVotes, error) {
@@ -207,11 +213,13 @@ func (s *Server) checkEarlierVotes() error {
 // majorities could form. The new id's file is written to start one epoch past the
 // last one used, which holds across a restart.
 //
-// If that cannot be done, nodeID does not vote until the daemon restarts, when
-// loadVotesLocked works the same epoch out again.
+// If that cannot be done, nodeID does not vote until its votes are loaded afresh: at
+// a restart, or after another join. loadVotesLocked then works the same epoch out
+// again from the files it can read.
 //
-// The epoch in memory is not raised here. That would make the join's own config
-// sync look old, and its Elected Node would not be adopted.
+// The epoch in memory is not raised here, because the join is not complete. This
+// node would turn down its peers' epoch and Elected Node before it could tell them
+// of a newer one, which InitiateJoin does last.
 func (s *Server) barEarlierVotes(nodeID string, members []string) error {
 	s.voteMu.Lock()
 	defer s.voteMu.Unlock()
@@ -222,10 +230,7 @@ func (s *Server) barEarlierVotes(nodeID string, members []string) error {
 		if err != nil {
 			return err
 		}
-		state, err := readVotes(path, identity)
-		if os.IsNotExist(err) {
-			state, err = newVotes(identity), nil
-		}
+		state, err := readOrStartVotes(path, identity)
 		if err != nil || !state.startPast(last) {
 			return err
 		}
