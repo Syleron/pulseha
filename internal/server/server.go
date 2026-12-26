@@ -147,8 +147,8 @@ type Server struct {
 	placeAddedIP func(iface, ip string) (placed bool, warning string)
 	announceIPs  func(iface string, ips []string) (skipped []string, err error)
 
-	// Optional seam for AddIPToGroup's duplicate address probe; nil is
-	// network.AddressHeldElsewhere.
+	// Optional seam for the duplicate address probe, used by AddIPToGroup and by
+	// a promotion past a stranger; nil is network.AddressHeldElsewhere.
 	probeAddedIP func(iface, ip string) (holder string, held bool, err error)
 
 	// Test hook run after a promotion's address transfer, before its final
@@ -1888,32 +1888,34 @@ var errIncumbentIsActive = errors.New("incumbent is reachable and reports itself
 // before MakePassive. The health checker's deep check uses the same 2s.
 const peerRoleProbeTimeout = 2 * time.Second
 
-// peerReportsActive asks nodeID for its role with the health-check RPC and
-// reports whether it answered, as itself and in this cluster, that it is
-// Active. Anything less — an error, a rejection, a foreign token, an
-// unidentified reply from an older binary — is not an answer, and the caller
-// carries on exactly as it did before it asked.
-func (s *Server) peerReportsActive(ctx context.Context, c *client.Client, nodeID string) bool {
-	localID, err := s.config.GetLocalNodeUUID()
+// askPeerHealth asks the peer who and what it is with the health-check RPC.
+func (s *Server) askPeerHealth(ctx context.Context, c *client.Client, cfg *config.Config) (*rpc.HealthCheckResponse, error) {
+	localID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
-		return false
+		return nil, err
 	}
-	token := s.config.Pulse.ClusterToken
-
 	hcCtx, cancel := context.WithTimeout(ctx, peerRoleProbeTimeout)
 	defer cancel()
-	resp, err := c.Server().HealthCheck(hcCtx, &rpc.HealthCheckRequest{NodeId: localID, ClusterToken: token})
+	return c.Server().HealthCheck(hcCtx, &rpc.HealthCheckRequest{NodeId: localID, ClusterToken: cfg.Pulse.ClusterToken})
+}
+
+// peerReportsActive reports whether nodeID answered askPeerHealth, as itself
+// and in this cluster, that it is Active. Anything less — an error, a
+// rejection, a foreign token, an unidentified reply from an older binary — is
+// not an answer, and the caller carries on exactly as it did before it asked.
+func peerReportsActive(cfg *config.Config, nodeID string, resp *rpc.HealthCheckResponse, err error) bool {
 	if err != nil || resp == nil || !resp.Success || resp.NodeId != nodeID {
 		return false
 	}
-	if token != "" && resp.ClusterToken != "" && resp.ClusterToken != token {
+	if token := cfg.Pulse.ClusterToken; token != "" && resp.ClusterToken != "" && resp.ClusterToken != token {
 		return false
 	}
 	return resp.Status == rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE
 }
 
 func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (released bool, provablyDown bool, err error) {
-	node := s.config.Nodes[nodeID]
+	cfg := s.currentConfig()
+	node := cfg.Nodes[nodeID]
 	if node == nil {
 		return false, false, fmt.Errorf("no configuration for node %s", nodeID)
 	}
@@ -1925,7 +1927,8 @@ func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (rel
 	}
 	defer remoteClient.Close()
 
-	if err := s.dialPeer(remoteClient, node.IP, node.Port); err != nil {
+	unnamed, err := s.dialPeerNotingStranger(remoteClient, node.IP, node.Port)
+	if err != nil {
 		// Only a malformed target reaches here — grpc.NewClient does not dial — so this is a
 		// local fault, not evidence about the peer.
 		return false, false, fmt.Errorf("failed to create connection to %s: %w", nodeID, err)
@@ -1972,8 +1975,29 @@ func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (rel
 	// first cycles after this daemon starts. For the second, MakePassive was not a confirmation
 	// but a demotion: a node one second into a restart told the healthy Active to drop all 118
 	// addresses, and it did. A peer that answers and says it is Active is the Active.
-	if s.peerReportsActive(ctx, remoteClient, nodeID) {
+	health, healthErr := s.askPeerHealth(ctx, remoteClient, cfg)
+	if peerReportsActive(cfg, nodeID, health, healthErr) {
 		return false, false, fmt.Errorf("%s: %w", nodeID, errIncumbentIsActive)
+	}
+
+	// The machine at this address was reset and belongs to another cluster now. It has nothing
+	// to release on the member's behalf and would decline, or refuse the call, for as long as it
+	// ran -- which read as "alive and still owning its IPs" and blocked every promotion. The
+	// member is unreachable, so this is decided like any other unreachable member, except that
+	// the machine is up and might still be carrying the addresses it had before the reset.
+	//
+	// Except a two-node cluster whose peer fails the handshake. That already promoted, on the
+	// Unavailable below, and asking the segment first could only take that away: a cloud network
+	// or a router running proxy ARP answers for every address (ADR-0002).
+	why := s.strangerAt(cfg, nodeID, health, healthErr, unnamed)
+	if why != nil && status.Code(healthErr) == codes.Unavailable && len(votingMembers(cfg)) < 3 {
+		return false, true, why
+	}
+	if why != nil {
+		if held := s.clusterAddressHeldElsewhere(ctx); held != nil {
+			return false, false, fmt.Errorf("%w, and %w", why, held)
+		}
+		return false, true, why
 	}
 
 	resp, err := remoteClient.Server().MakePassive(ctx, &rpc.MakePassiveRequest{NodeId: nodeID})
@@ -2248,6 +2272,28 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				provablyDown = false
 			}
 
+			// A forced promotion goes on. The operator has asked for this node whatever is in the
+			// way, the machine answering is not a member anyone can demote, and an incumbent may
+			// already have been demoted above: stopping here would leave the group with no Active
+			// at all, and say so only in this log.
+			//
+			// Otherwise stop, and silently, unlike the abort below. Whoever answers for the address
+			// may be this cluster's own new Active: the probe takes about a second and elections
+			// run every second, so another promotion can land while this one is asking. Restoring
+			// the states from before that and broadcasting them demoted the node that had just been
+			// promoted. An unforced promotion has demoted nobody on this path, so there is nothing
+			// to undo.
+			if errors.Is(err, errFloatingIPAnswered) {
+				if !forceDemote {
+					s.logger.Error("PROMOTE_ASYNC: Aborting promotion - another host answers for a floating IP",
+						"unconfirmed_node", id, "target", targetNodeID, "error", err)
+					return
+				}
+				s.logger.Warn("PROMOTE_ASYNC: Forced promotion although another host answers for a floating IP; both may now hold it",
+					"unconfirmed_node", id, "target", targetNodeID, "error", err)
+				provablyDown = true
+			}
+
 			// A transport failure is evidence of unreachability only. A reachable
 			// but wedged peer blocks takeover even when a majority is available.
 			stillAlive := !provablyDown
@@ -2276,6 +2322,18 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				"error", err)
 			if mm := s.memberList.GetMemberByID(id); mm != nil {
 				mm.MarkUnreachable()
+			}
+		}
+
+		// Confirming takes seconds, and this promotion was decided on there being no Active. If
+		// one has appeared since, the election it came from is over.
+		if !forceDemote {
+			for id, m := range s.memberList.MembersSnapshot() {
+				if m.GetStatus() == membership.StatusActive {
+					s.logger.Info("PROMOTE_ASYNC: Standing down - a member became Active while this promotion was being confirmed",
+						"active_node", id, "target", targetNodeID)
+					return
+				}
 			}
 		}
 	}
@@ -2586,6 +2644,10 @@ func (s *Server) HealthCheck(ctx context.Context, req *rpc.HealthCheckRequest) (
 			Success:      false,
 			Message:      "cluster token mismatch",
 			ClusterToken: localToken,
+			// Who is refusing, so that the caller can tell a member it has
+			// fallen out of step with from a machine that was reset into a
+			// cluster of its own. See strangerAt.
+			NodeId: cfg.Pulse.LocalNode,
 		}, nil
 	}
 
@@ -5714,6 +5776,18 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 	preSyncEpoch := s.GetClusterEpoch()
 
 	if isFullConfig {
+		// Before the version is looked at, because the answer to a version is an
+		// invitation: told that this node is ahead, the sender would pull this
+		// cluster's config in turn. Permanent, since no retry can change it.
+		if configFromAnotherCluster(s.currentConfig(), req.Config) {
+			s.logger.Warn("CONFIG_SYNC: refusing the config of a cluster this node is not in",
+				"sender", senderID)
+			return &rpc.ConfigSyncResponse{
+				Success: false,
+				Message: permanentRejectionPrefix + "this node belongs to a different cluster",
+			}, nil
+		}
+
 		// Drop a snapshot the sender has already superseded. ConfigSync applies a
 		// carried group wholesale, and since defect #43 applies its absence too, so
 		// an older snapshot delivered late used to overwrite a newer one with no way

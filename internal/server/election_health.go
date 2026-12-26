@@ -97,10 +97,21 @@ func (s *Server) checkElectionPeer(ctx context.Context, cfg *config.Config, id s
 	if err != nil {
 		return err
 	}
+	unnamed := noteUnnamedCertificate(creds)
 	if err := c.Connect(node.IP, node.Port, creds); err != nil {
 		return err
 	}
 	reply, err := c.Server().HealthCheck(ctx, &rpc.HealthCheckRequest{NodeId: cfg.Pulse.LocalNode, ClusterToken: cfg.Pulse.ClusterToken})
+	if why := s.strangerAt(cfg, id, reply, err, unnamed); why != nil {
+		// The member is not there: treated as the refused connection above is.
+		// Whether its addresses are still up on that machine is asked by the
+		// promoting node, which is the one about to claim them.
+		if m.RecentlyReportedActive(time.Now(), grace) {
+			return fmt.Errorf("member %s recently reported Active", id)
+		}
+		s.logger.Warn("Not counting a node from another cluster as an incumbent", "member", id, "reason", why)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("cannot confirm reachable member %s's role: %w", id, err)
 	}
