@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/syleron/pulseha/internal/client"
 	"github.com/syleron/pulseha/internal/clustertls"
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/network"
@@ -43,7 +44,7 @@ import (
 // asking in turn would hold a 200-address group dark for over three minutes.
 const addressProbeWorkers = 32
 
-// errFloatingIPAnswered is clusterAddressHeldElsewhere's positive answer.
+// errFloatingIPAnswered is addressHeldAgainst's positive answer.
 var errFloatingIPAnswered = errors.New("a floating IP is still answered for")
 
 // strangerAt reports why the daemon answering at member id's address is not that
@@ -148,8 +149,70 @@ func noteUnnamedCertificate(creds *tls.Config) *atomic.Bool {
 	return unnamed
 }
 
-// clusterAddressHeldElsewhere asks the segment whether any host answers for a
-// floating IP this node carries, and names the first that does.
+// addressHeldAgainst reports a host that still answers for a floating IP targetID is
+// about to take, or nil.
+//
+// The target is asked, not this node's own segments. The target is where the
+// addresses go up, and this node may be on other segments or carry none of the
+// group. The target does check for itself once it is told to promote, but by then
+// this node is already placing the addresses on it.
+//
+// A target that cannot be asked is most likely on a build without the call. This
+// node's own segments are then the best evidence there is.
+func (s *Server) addressHeldAgainst(ctx context.Context, cfg *config.Config, targetID string) error {
+	holder, asked := "", false
+	if node := cfg.Nodes[targetID]; node != nil && targetID != cfg.Pulse.LocalNode {
+		var err error
+		if holder, err = s.askForAddressHolder(ctx, cfg, node); err != nil {
+			s.logger.Warn("Could not ask the node being promoted whether another host holds a floating IP; asking from this node instead",
+				"target", targetID, "error", err)
+		} else {
+			asked = true
+		}
+	}
+	if !asked {
+		holder = s.findAddressHolder(ctx)
+	}
+	if holder == "" {
+		return nil
+	}
+	if asked {
+		holder += ", as seen from " + targetID
+	}
+	return fmt.Errorf("%w: %s", errFloatingIPAnswered, holder)
+}
+
+func (s *Server) askForAddressHolder(ctx context.Context, cfg *config.Config, node *config.Node) (string, error) {
+	c, err := client.New()
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	if err := s.dialPeer(c, node.IP, node.Port); err != nil {
+		return "", err
+	}
+	resp, err := c.Server().FindAddressHolder(ctx, &rpc.FindAddressHolderRequest{
+		InitiatorId: cfg.Pulse.LocalNode, ClusterToken: cfg.Pulse.ClusterToken})
+	if err != nil {
+		return "", err
+	}
+	return resp.Holder, nil
+}
+
+// FindAddressHolder answers a member that is about to promote this node.
+func (s *Server) FindAddressHolder(ctx context.Context, req *rpc.FindAddressHolderRequest) (*rpc.FindAddressHolderResponse, error) {
+	cfg, err := s.voteConfig()
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	if err := verifyVoter(ctx, cfg, req.InitiatorId, req.ClusterToken); err != nil {
+		return nil, err
+	}
+	return &rpc.FindAddressHolderResponse{Holder: s.findAddressHolder(ctx)}, nil
+}
+
+// findAddressHolder asks the segment whether any host answers for a floating IP
+// this node carries, and names the first that does, or returns "".
 //
 // Only for a promotion past a stranger. An ordinary failover must not ask: its
 // previous holder is expected to answer until the announcement lands (see
@@ -160,8 +223,8 @@ func noteUnnamedCertificate(creds *tls.Config) *atomic.Bool {
 // not hold the promotion: with arping missing it would otherwise leave the group
 // dark for good, which is the worse of the two (ADR-0002). It is logged, whatever
 // the reason: the probe failed, ctx ran out, the interface is not here, or this node
-// carries none of the group it is promoting somebody for.
-func (s *Server) clusterAddressHeldElsewhere(ctx context.Context) error {
+// carries none of the group.
+func (s *Server) findAddressHolder(ctx context.Context) string {
 	check := s.probeAddedIP
 	if check == nil {
 		check = func(iface, ip string) (string, bool, error) {
@@ -198,7 +261,7 @@ func (s *Server) clusterAddressHeldElsewhere(ctx context.Context) error {
 	var (
 		wg      sync.WaitGroup
 		mu      pulselock.Mutex
-		found   error
+		found   string
 		unknown int
 		lastErr error
 	)
@@ -213,8 +276,8 @@ func (s *Server) clusterAddressHeldElsewhere(ctx context.Context) error {
 				switch {
 				case err != nil:
 					unknown, lastErr = unknown+1, err
-				case held && found == nil:
-					found = fmt.Errorf("%w: %s on %s by %s", errFloatingIPAnswered, t.ip, t.iface, holder)
+				case held && found == "":
+					found = fmt.Sprintf("%s on %s by %s", t.ip, t.iface, holder)
 					stop()
 				}
 				mu.Unlock()
@@ -235,7 +298,7 @@ feed:
 	wg.Wait()
 
 	nothingCarried := configured > 0 && len(targets) == 0
-	if found == nil && (unknown > 0 || asked < len(targets) || nothingCarried) {
+	if found == "" && (unknown > 0 || asked < len(targets) || nothingCarried) {
 		s.logger.Warn("Could not check every floating IP for another holder before promoting; one may end up on two hosts",
 			"configured", configured, "carried_here", len(targets), "not_asked", len(targets)-asked,
 			"failed", unknown, "error", lastErr)

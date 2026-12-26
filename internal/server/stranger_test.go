@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -152,7 +153,7 @@ func TestAMemberThatRefusesThisNodeIsNotTakenForAStranger(t *testing.T) {
 
 			// Whether the member agrees to release is its own answer to give.
 			// What it must not be is passed over without having given one.
-			released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer)
+			released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal)
 
 			if !released && provablyDown {
 				t.Errorf("a live member was passed over without releasing (err %v)", err)
@@ -178,7 +179,7 @@ func TestATwoNodeSurvivorOfAReimagedPeerIsNotHeldUpByTheProbe(t *testing.T) {
 	putResetNodeAt(t, s, selfPromotePeer, "node-a-reset", resetNewCertificate)
 	s.probeAddedIP = func(string, string) (string, bool, error) { return "02:42:ac:11:00:02", true, nil }
 
-	if _, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer); !provablyDown {
+	if _, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal); !provablyDown {
 		t.Errorf("provablyDown = false (err %v), want true", err)
 	}
 }
@@ -208,7 +209,7 @@ func TestAStrangerIsOnlyPassedOverIfNobodyAnswersForTheAddresses(t *testing.T) {
 				putResetNodeAt(t, s, "c", "c-reset", kind)
 				s.probeAddedIP = tc.probe
 
-				released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), "c")
+				released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), "c", "a")
 
 				if released {
 					t.Error("released = true; a stranger cannot release on the member's behalf")
@@ -240,8 +241,8 @@ func TestEveryAddressOfALargeGroupIsAskedAboutConcurrently(t *testing.T) {
 	}
 
 	start := time.Now()
-	if err := s.clusterAddressHeldElsewhere(context.Background()); err != nil {
-		t.Fatalf("held = %v, want none", err)
+	if holder := s.findAddressHolder(context.Background()); holder != "" {
+		t.Fatalf("held = %v, want none", holder)
 	}
 	if got := asked.Load(); got != 200 {
 		t.Errorf("asked about %d addresses, want 200", got)
@@ -258,8 +259,8 @@ func TestAHeldIPv6AddressStopsThePromotion(t *testing.T) {
 	s.probeAddedIP = func(_, ip string) (string, bool, error) {
 		return "02:42:ac:11:00:02", ip == "2001:db8::1", nil
 	}
-	if err := s.clusterAddressHeldElsewhere(context.Background()); !errors.Is(err, errFloatingIPAnswered) {
-		t.Fatalf("held = %v, want the IPv6 address reported", err)
+	if holder := s.findAddressHolder(context.Background()); holder != "2001:db8::1 on eth0 by 02:42:ac:11:00:02" {
+		t.Fatalf("held = %v, want the IPv6 address reported", holder)
 	}
 }
 
@@ -490,8 +491,8 @@ func TestAddressesThatCannotBeCheckedAreLogged(t *testing.T) {
 			s.config.Nodes["a"].IPGroups = tc.ipGroups
 			s.probeAddedIP = tc.probe
 
-			if err := s.clusterAddressHeldElsewhere(context.Background()); err != nil {
-				t.Fatalf("held = %v, want the promotion to go on", err)
+			if holder := s.findAddressHolder(context.Background()); holder != "" {
+				t.Fatalf("held = %v, want the promotion to go on", holder)
 			}
 			if warned := bytes.Contains(out.Bytes(), []byte("Could not check every floating IP")); warned != tc.warned {
 				t.Errorf("warned = %v, want %v: %s", warned, tc.warned, out.String())
@@ -505,8 +506,92 @@ func TestAddressesThatCannotBeCheckedAreLogged(t *testing.T) {
 		s.probeAddedIP = free
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err := s.clusterAddressHeldElsewhere(ctx); err != nil {
-			t.Errorf("held = %v; running out of time is not an answer", err)
+		if holder := s.findAddressHolder(ctx); holder != "" {
+			t.Errorf("held = %v; running out of time is not an answer", holder)
 		}
 	})
+}
+
+// The node being promoted is where the addresses go up, so its segment is the one
+// that counts. The node promoting it may be on another, or carry none of the group.
+func TestTheNodeBeingPromotedIsAskedWhoHoldsItsAddresses(t *testing.T) {
+	const mac = "02:42:ac:11:00:02"
+	answer := func(held bool) func(string, string) (string, bool, error) {
+		return func(string, string) (string, bool, error) { return mac, held, nil }
+	}
+	for _, tc := range []struct {
+		name            string
+		target          string
+		oldBuild        bool
+		here, there     bool // whether the address is held, asked from each node
+		held, fromThere bool
+	}{
+		{name: "held where it is going", target: "b", there: true, held: true, fromThere: true},
+		{name: "held only where it is not going", target: "b", here: true},
+		{name: "free", target: "b"},
+		{name: "an older build cannot be asked", target: "b", oldBuild: true, here: true, held: true},
+		{name: "promoting itself", target: "a", here: true, held: true},
+		{name: "promoting itself, held elsewhere", target: "a", there: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newOverlappingPromotion(t, nil)
+			s.probeAddedIP = answer(tc.here)
+
+			there := newVotingServer(t, "b")
+			there.config.Nodes["b"].IPGroups = map[string][]string{"eth1": {"group"}}
+			there.config.Groups["group"] = []string{"10.0.0.1/32"}
+			there.probeAddedIP = answer(tc.there)
+			var peer rpc.ServerServer = there
+			if tc.oldBuild {
+				peer = rpc.UnimplementedServerServer{}
+			}
+			// At the target's address either way: a node must not ask itself over the wire.
+			setVoterAddress(t, s, tc.target, serveVoter(t, peer))
+
+			_, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), "c", tc.target)
+			if held := errors.Is(err, errFloatingIPAnswered); held != tc.held || provablyDown == tc.held {
+				t.Fatalf("held = %v, provablyDown = %v, want held %v: %v", held, provablyDown, tc.held, err)
+			}
+			if tc.held && strings.Contains(err.Error(), "10.0.0.1 on eth1 by "+mac+", as seen from b") != tc.fromThere {
+				t.Errorf("err = %v", err)
+			}
+
+			if tc.held {
+				before := s.GetClusterEpoch()
+				s.performPromotionAsync(tc.target, nil, false)
+				if got := s.memberList.GetMemberByID(tc.target).GetStatus(); got == membership.StatusActive {
+					t.Error("promoted over a machine that still holds the address")
+				}
+				if after := s.GetClusterEpoch(); after != before {
+					t.Errorf("cluster epoch %d -> %d for a promotion that did not happen", before, after)
+				}
+			}
+		})
+	}
+}
+
+// Anybody who can reach the port could otherwise make a node probe its segments.
+func TestOnlyAMemberMayAskWhoHoldsAnAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, token string
+		answered        bool
+	}{
+		{"a member", "a", "vote-test-secret", true},
+		{"not a member", "x", "vote-test-secret", false},
+		{"no name", "", "vote-test-secret", false},
+		{"wrong token", "a", "other", false},
+		{"no token", "a", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newVotingServer(t, "b")
+			s.config.Nodes["b"].IPGroups = map[string][]string{"eth0": {"group"}}
+			probed := atomic.Bool{}
+			s.probeAddedIP = func(string, string) (string, bool, error) { probed.Store(true); return "", false, nil }
+
+			_, err := s.FindAddressHolder(context.Background(), &rpc.FindAddressHolderRequest{InitiatorId: tc.id, ClusterToken: tc.token})
+			if (err == nil) != tc.answered || probed.Load() != tc.answered {
+				t.Errorf("err = %v, probed = %v, want answered %v", err, probed.Load(), tc.answered)
+			}
+		})
+	}
 }

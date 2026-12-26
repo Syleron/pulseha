@@ -1881,7 +1881,7 @@ func peerReportsActive(cfg *config.Config, nodeID string, resp *rpc.HealthCheckR
 	return resp.Status == rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE
 }
 
-func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (released bool, provablyDown bool, err error) {
+func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID, targetID string) (released bool, provablyDown bool, err error) {
 	cfg := s.currentConfig()
 	node := cfg.Nodes[nodeID]
 	if node == nil {
@@ -1962,7 +1962,7 @@ func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (rel
 		return false, true, why
 	}
 	if why != nil {
-		if held := s.clusterAddressHeldElsewhere(ctx); held != nil {
+		if held := s.addressHeldAgainst(ctx, cfg, targetID); held != nil {
 			return false, false, fmt.Errorf("%w, and %w", why, held)
 		}
 		return false, true, why
@@ -2201,7 +2201,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			// a healthy but loaded incumbent overran the flat deadline — and an overrun is
 			// read as "still owns its IPs", which aborts a promotion that was safe.
 			mpCtx, mpCancel := context.WithTimeout(context.Background(), s.demotionTimeout())
-			released, provablyDown, err := s.confirmPeerReleasedIPs(mpCtx, id)
+			released, provablyDown, err := s.confirmPeerReleasedIPs(mpCtx, id, targetNodeID)
 			mpCancel()
 			if released {
 				s.logger.Info("PROMOTE_ASYNC: Confirmed unreachable node released its floating IPs", "node_id", id)

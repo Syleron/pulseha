@@ -27,8 +27,10 @@ runs another cluster at a member's address. It counts as a failed probe once it 
 shown not to be the member: it refuses as a different node id in a different
 cluster, or holds a certificate no member has. A mismatch alone is not enough,
 because a member that missed a token rotation refuses the same way. The promoting
-node then asks its segment (ARP, or neighbour discovery for IPv6) whether any host
-still answers for the floating IPs, and does not promote if one does, unless forced.
+node then has the node being promoted ask its own segment (ARP, or neighbour
+discovery for IPv6) whether any host still answers for the floating IPs, and does not
+promote if one does, unless forced. If that node cannot be asked, as on an older
+build, the promoting node asks from its own interfaces instead.
 A two-node cluster whose peer has a new certificate promotes without asking. An
 address that cannot be asked about does not hold the promotion and is logged.
 These are local observations, independent of the proposer's gossip.
