@@ -221,6 +221,11 @@ pulsectl node maintenance --disable --node-id <NEW NODE ID>
 To remove the local node from its cluster: `pulsectl cluster leave`. To remove another node:
 `pulsectl node remove --node-id <ID>`.
 
+A node that was reset can still have floating IPs up on its interfaces. Removing it is refused
+until they are taken down on that machine, because the remaining nodes would bring the same
+addresses up. `--force` removes it anyway. Switching to `active-passive` is refused for the same
+reason.
+
 ### Cluster mode
 
 ```bash

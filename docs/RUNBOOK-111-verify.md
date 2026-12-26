@@ -308,7 +308,8 @@ sudo pulsectl node maintenance --disable       # a join always lands in maintena
 ```
 
 Remove it from the healthy node first (`pulsectl node remove --node-id …`) so it is not carrying
-a stale entry. `Join` is the one RPC an unnamed certificate may call, and the join records the
+a stale entry. If that is refused because the machine still holds floating IPs, take them down on it
+first (`ip addr del <address> dev <interface>`). `Join` is the one RPC an unnamed certificate may call, and the join records the
 joiner's certificate, which is what puts it back in the trust set.
 
 The node also takes itself **out of failover promotion** while this is true, so it cannot elect

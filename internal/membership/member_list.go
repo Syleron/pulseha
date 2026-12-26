@@ -281,14 +281,8 @@ func (m *MemberList) Place(plan map[string][]string) error {
 	if m.config.Pulse.Mode != "active-active" {
 		return fmt.Errorf("the cluster is no longer active-active")
 	}
-	claimed := make(map[string]bool)
-	for _, member := range m.Members {
-		for _, ip := range member.GetActiveIPs() {
-			claimed[ip] = true
-		}
-	}
 	for id, ips := range plan {
-		plan[id] = slices.DeleteFunc(ips, func(ip string) bool { return claimed[ip] })
+		plan[id] = m.unclaimedLocked(ips, "")
 	}
 	nodes := m.getAvailableNodes()
 	if len(nodes) == 0 {
@@ -636,49 +630,51 @@ func (m *MemberList) RemoveMember(id string) error {
 	m.Lock()
 	defer m.Unlock()
 
-	// First try to find by node ID
-	if member, exists := m.Members[id]; exists {
-		// Found by node ID
-		m.logger.Debug("Removing member", "id", id)
-		// Redistribute IPs if member was active. GetActiveIPs reads under the
-		// member lock, and the locked variant is required here because this
-		// already holds the member list lock.
-		if held := member.GetActiveIPs(); len(held) > 0 {
-			if err := m.redistributeIPsLocked(held); err != nil {
-				m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
+	member := m.Members[id]
+	if member == nil {
+		for _, candidate := range m.Members {
+			if candidate.Hostname == id {
+				member = candidate
+				break
 			}
 		}
-
-		// TODO: Add selective connection cleanup - connections needed for voting
-		// member.Close()
-
-		// Remove member
-		delete(m.Members, id)
-		return nil
 	}
+	if member == nil {
+		return fmt.Errorf("member with ID or hostname %s not found", id)
+	}
+	m.logger.Debug("Removing member", "id", member.ID, "hostname", member.Hostname)
 
-	// If not found by ID, try to find by hostname
-	for _, member := range m.Members {
-		if member.Hostname == id {
-			// Found by hostname
-			m.logger.Debug("Removing member by hostname", "hostname", id, "id", member.ID)
-			// Redistribute IPs if member was active (see the by-ID branch above).
-			if held := member.GetActiveIPs(); len(held) > 0 {
-				if err := m.redistributeIPsLocked(held); err != nil {
-					m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
-				}
-			}
-
-			// TODO: Add selective connection cleanup - connections needed for voting
-			// member.Close()
-
-			// Remove member
-			delete(m.Members, member.ID)
-			return nil
+	// Redistribute what it held. This runs on every node, and only the coordinator
+	// clears what a failed member held once it has placed it elsewhere, so the record
+	// here can be of addresses another member serves by now.
+	if held := m.unclaimedLocked(member.GetActiveIPs(), member.ID); len(held) > 0 {
+		// The locked variant, because this already holds the member list lock.
+		if err := m.redistributeIPsLocked(held); err != nil {
+			m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
 		}
 	}
 
-	return fmt.Errorf("member with ID or hostname %s not found", id)
+	// TODO: Add selective connection cleanup - connections needed for voting
+	// member.Close()
+
+	delete(m.Members, member.ID)
+	return nil
+}
+
+// unclaimedLocked returns those of ips that no member other than except claims.
+//
+// Requires m.Lock() held.
+func (m *MemberList) unclaimedLocked(ips []string, except string) []string {
+	claimed := make(map[string]bool)
+	for id, member := range m.Members {
+		if id == except {
+			continue
+		}
+		for _, ip := range member.GetActiveIPs() {
+			claimed[ip] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(ips), func(ip string) bool { return claimed[ip] })
 }
 
 // ForgetMember drops a member without moving its addresses.

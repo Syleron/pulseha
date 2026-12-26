@@ -251,31 +251,7 @@ func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ..
 		}
 		asked++
 		go func() {
-			found <- func() error {
-				// Most are simply down, and a machine that drops packets would
-				// otherwise hold this up for the whole health-check timeout.
-				probe, err := net.DialTimeout("tcp", net.JoinHostPort(utils.SanitizeIPv6(node.IP), node.Port), incumbentDialTimeout)
-				if err != nil {
-					return nil
-				}
-				_ = probe.Close()
-
-				c, err := client.New()
-				if err != nil {
-					return nil
-				}
-				defer c.Close()
-				unnamed, err := s.dialPeerNotingStranger(c, node.IP, node.Port)
-				if err != nil {
-					return nil
-				}
-				reply, err := s.askPeerHealth(ctx, c, cfg)
-				// The two-node exception confirmPeerReleasedIPs makes (ADR-0002).
-				if status.Code(err) == codes.Unavailable && len(votingMembers(cfg)) < 3 {
-					return nil
-				}
-				return s.strangerAt(cfg, id, reply, err, unnamed)
-			}()
+			found <- s.strangerAtAddressOf(ctx, cfg, id, node)
 		}()
 	}
 	var why error
@@ -285,6 +261,34 @@ func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ..
 		}
 	}
 	return why
+}
+
+// strangerAtAddressOf asks the machine at member id's address who it is, and reports
+// why it is a stranger, or nil if it is not shown to be one.
+func (s *Server) strangerAtAddressOf(ctx context.Context, cfg *config.Config, id string, node *config.Node) error {
+	// Most are simply down, and a machine that drops packets would otherwise hold
+	// this up for the whole health-check timeout.
+	probe, err := net.DialTimeout("tcp", net.JoinHostPort(utils.SanitizeIPv6(node.IP), node.Port), incumbentDialTimeout)
+	if err != nil {
+		return nil
+	}
+	_ = probe.Close()
+
+	c, err := client.New()
+	if err != nil {
+		return nil
+	}
+	defer c.Close()
+	unnamed, err := s.dialPeerNotingStranger(c, node.IP, node.Port)
+	if err != nil {
+		return nil
+	}
+	reply, err := s.askPeerHealth(ctx, c, cfg)
+	// The two-node exception confirmPeerReleasedIPs makes (ADR-0002).
+	if status.Code(err) == codes.Unavailable && len(votingMembers(cfg)) < 3 {
+		return nil
+	}
+	return s.strangerAt(cfg, id, reply, err, unnamed)
 }
 
 // anyHeldAgainst is addressHeldAgainst for targets, which targetID carries.

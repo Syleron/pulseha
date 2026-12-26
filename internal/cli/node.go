@@ -117,11 +117,16 @@ mode the released IPs are redistributed across the remaining nodes.`,
 
 func newNodeRemoveCmd() *cobra.Command {
 	var nodeID string
+	var force bool
 
 	cmd := &cobra.Command{
 		Use:   "remove",
 		Short: "Remove a node from the cluster",
-		Long:  `Remove a node from the cluster with coordinated quorum-based removal across all members`,
+		Long: `Remove a node from the cluster with coordinated quorum-based removal across all members.
+
+Refused if the machine at the node's address was reset and still holds floating IPs:
+the remaining nodes would bring the same addresses up. Take them down on that machine
+first, or use --force to remove the node anyway.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if nodeID == "" {
 				return fmt.Errorf("--node-id is required")
@@ -136,7 +141,7 @@ func newNodeRemoveCmd() *cobra.Command {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			resp, err := c.CLI().Leave(ctx, &rpc.LeaveRequest{NodeId: nodeID})
+			resp, err := c.CLI().Leave(ctx, &rpc.LeaveRequest{NodeId: nodeID, Force: force})
 			if err != nil {
 				return err
 			}
@@ -149,6 +154,7 @@ func newNodeRemoveCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&nodeID, "node-id", "", "Node ID (UUID) of the node to remove (required)")
+	cmd.Flags().BoolVar(&force, "force", false, "Remove the node even if a machine at its address still holds floating IPs")
 	cmd.MarkFlagRequired("node-id")
 
 	return cmd

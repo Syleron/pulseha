@@ -1696,6 +1696,17 @@ func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveRe
 		}, nil
 	}
 
+	if !req.Force {
+		if why := s.whyNotRemove(ctx, member.ID); why != nil {
+			s.logger.Warn("Refusing to remove a node whose floating IPs are still held", "node_id", member.ID, "error", why)
+			return &rpc.LeaveResponse{
+				Success: false,
+				Message: fmt.Sprintf("not removed: %v. Take them down there first, or they would be up on two machines. "+
+					"To remove the node anyway, use --force", why),
+			}, nil
+		}
+	}
+
 	// Remote node removal - use CoordinateRemoval for cluster-wide consistency
 	s.logger.Info("Removing remote node via coordinated removal", "node_id", member.ID, "hostname", member.Hostname)
 
@@ -3300,6 +3311,16 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	if err := s.awaitConfigCurrent(ctx); err != nil {
 		return &rpc.SetModeResponse{Success: false, Message: err.Error()}, nil
 	}
+	// Before the lock, because it asks other nodes.
+	if req.Mode == "active-passive" && s.currentConfig().Pulse.Mode == "active-active" {
+		if why := s.whyNotConsolidate(ctx); why != nil {
+			s.logger.Warn("Refusing to switch to active-passive while floating IPs are held outside the cluster", "error", why)
+			return &rpc.SetModeResponse{
+				Success: false,
+				Message: fmt.Sprintf("mode not changed: %v. Take them down there first, or they would be up on two machines", why),
+			}, nil
+		}
+	}
 	s.Lock()
 	defer s.Unlock()
 
@@ -3361,15 +3382,10 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	// bringing it up on the destination.
 	if req.Mode == "active-active" {
 		if !s.seedActiveActiveAssignments() {
-			s.logger.Warn("No active node found on switch to active-active; redistributing the whole group")
-			var allIPs []string
-			for _, ips := range s.config.Groups {
-				allIPs = append(allIPs, ips...)
-			}
-			if err := s.memberList.RedistributeIPs(allIPs); err != nil {
-				s.logger.Error("Failed to redistribute IPs", "error", err)
-				// Continue anyway as the mode change is already saved
-			}
+			// The coordinator's next pass finds the whole group orphaned and places it.
+			// Not placed here: that pass first asks whether a machine that was reset
+			// still holds any of it, and this would be doing it under s.Lock().
+			s.logger.Warn("No active node found on switch to active-active; leaving the group for the coordinator to place")
 		}
 	}
 
