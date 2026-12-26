@@ -510,7 +510,8 @@ func TestAddressesThatCannotBeCheckedAreLogged(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		targets, _ := s.carriedAddresses(s.config, "a")
-		holder, unchecked, reason := s.probeAddresses(ctx, targets)
+		found := s.probeAddresses(ctx, targets)
+		holder, unchecked, reason := found.holder, found.unchecked, found.reason
 		if holder != "" || len(unchecked)+1 < len(targets) || !errors.Is(reason, context.Canceled) {
 			t.Errorf("held = %q, unchecked = %v (%v); running out of time is not an answer", holder, unchecked, reason)
 		}
@@ -638,8 +639,9 @@ func TestOnlyWhatTheTargetCouldNotCheckIsAskedAboutHere(t *testing.T) {
 		return "", false, nil
 	}
 
-	holder, left, reason := s.probeUnchecked(context.Background(), s.config,
+	found := s.probeUnchecked(context.Background(), s.config,
 		[]string{"10.0.0.2", "10.0.0.3", "10.0.0.4"}, errors.New("no arping"))
+	holder, left, reason := found.holder, found.unchecked, found.reason
 
 	slices.Sort(asked)
 	if holder != "" || !slices.Equal(asked, []string{"10.0.0.2", "10.0.0.3"}) {

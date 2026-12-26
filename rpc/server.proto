@@ -83,7 +83,7 @@ service Server {
     rpc BringUpIP(UpIpRequest) returns (UpIpResponse) {}
     rpc BringDownIP(DownIpRequest) returns (DownIpResponse) {}
     rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse) {}
-    // Asked of the node about to be promoted. See FindAddressHolderRequest.
+    // Asked of a node about to be given addresses. See FindAddressHolderRequest.
     rpc FindAddressHolder(FindAddressHolderRequest) returns (FindAddressHolderResponse) {}
     rpc Logs(LogsRequest) returns (LogsResponse) {}
     rpc Remove(RemoveRequest) returns (RemoveResponse) {}
@@ -196,8 +196,8 @@ message PromoteResponse {
 //
 // Whether any other host answers for the addresses the receiver is about to be
 // given, asked from the receiver's own interfaces. A node promoting another one
-// past a machine that was reset cannot find that out itself: it may be on other
-// segments, or carry none of the group.
+// past a machine that was reset, or sharing out a failed node's addresses, cannot find
+// that out itself: it may be on other segments, or carry none of the group.
 message FindAddressHolderRequest {
     string initiator_id = 1;
     string cluster_token = 2;
@@ -217,6 +217,8 @@ message FindAddressHolderResponse {
     // Addresses the receiver could not ask about, and why. Not the same as free.
     repeated string unchecked_ips = 2;
     string reason = 3;
+    // Every address that was answered for. holder describes one of them.
+    repeated string held_ips = 4;
 }
 
 // ConfigSync Request/Response

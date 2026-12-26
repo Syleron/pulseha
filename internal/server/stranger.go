@@ -17,12 +17,14 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -38,11 +40,12 @@ import (
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/network"
 	"github.com/syleron/pulseha/packages/pulselock"
+	"github.com/syleron/pulseha/packages/utils"
 	"github.com/syleron/pulseha/rpc"
 )
 
-// addressProbeWorkers is how many addresses are asked about at once before a
-// promotion past a stranger. A free address costs the probe its full second, so
+// addressProbeWorkers is how many addresses are asked about at once before they are
+// placed past a stranger. A free address costs the probe its full second, so
 // asking in turn would hold a 200-address group dark for over three minutes.
 const addressProbeWorkers = 32
 
@@ -249,6 +252,14 @@ func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ..
 		asked++
 		go func() {
 			found <- func() error {
+				// Most are simply down, and a machine that drops packets would
+				// otherwise hold this up for the whole health-check timeout.
+				probe, err := net.DialTimeout("tcp", net.JoinHostPort(utils.SanitizeIPv6(node.IP), node.Port), incumbentDialTimeout)
+				if err != nil {
+					return nil
+				}
+				_ = probe.Close()
+
 				c, err := client.New()
 				if err != nil {
 					return nil
@@ -259,6 +270,10 @@ func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ..
 					return nil
 				}
 				reply, err := s.askPeerHealth(ctx, c, cfg)
+				// The two-node exception confirmPeerReleasedIPs makes (ADR-0002).
+				if status.Code(err) == codes.Unavailable && len(votingMembers(cfg)) < 3 {
+					return nil
+				}
 				return s.strangerAt(cfg, id, reply, err, unnamed)
 			}()
 		}()
@@ -274,45 +289,112 @@ func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ..
 
 // anyHeldAgainst is addressHeldAgainst for targets, which targetID carries.
 func (s *Server) anyHeldAgainst(ctx context.Context, cfg *config.Config, targetID string, targets []addressOn) error {
-	var holder string
-	var unchecked []string
-	var reason error
-	if targetID == cfg.Pulse.LocalNode {
-		holder, unchecked, reason = s.probeAddresses(ctx, targets)
-	} else {
-		holder, unchecked, reason = s.askForAddressHolder(ctx, cfg, targetID, targets)
-		if holder != "" {
-			holder += ", as seen from " + targetID
-		} else if len(unchecked) > 0 {
-			s.logger.Warn("The node being promoted could not check whether another host holds its floating IPs; checking from this node instead",
-				"target", targetID, "unchecked", len(unchecked), "error", reason)
-			holder, unchecked, reason = s.probeUnchecked(ctx, cfg, unchecked, reason)
-		}
-	}
-	if holder != "" {
-		return fmt.Errorf("%w: %s", errFloatingIPAnswered, holder)
-	}
-	if len(unchecked) > 0 {
-		s.logger.Warn("Could not check every floating IP for another holder before promoting; one may end up on two hosts",
-			"target", targetID, "carried", len(targets), "unchecked", len(unchecked), "error", reason)
+	if found := s.askWhoHolds(ctx, cfg, targetID, targets); found.holder != "" {
+		return fmt.Errorf("%w: %s", errFloatingIPAnswered, found.holder)
 	}
 	return nil
 }
 
+// AddressesHeldByStranger is the same question for active-active, where the addresses
+// of a failed node are shared out: which of those in plan, node id to addresses, does
+// another host still answer for. Nobody is asked unless an unreachable member's
+// address turns out to be a stranger's.
+//
+// It says which, rather than whether, because the rest can go up.
+func (s *Server) AddressesHeldByStranger(plan map[string][]string) map[string]bool {
+	ctx, cancel := context.WithTimeout(context.Background(), s.demotionTimeout())
+	defer cancel()
+	cfg := s.currentConfig()
+	why := s.findStranger(ctx, cfg)
+	if why == nil {
+		return nil
+	}
+
+	held := make(map[string]bool)
+	var mu pulselock.Mutex
+	var wg sync.WaitGroup
+	for id, ips := range plan {
+		carried, _ := s.carriedAddresses(cfg, id)
+		spelled := make(map[string]string, len(ips)) // without its mask, as planned
+		for _, ip := range ips {
+			address, _, _ := strings.Cut(ip, "/")
+			spelled[address] = ip
+		}
+		targets := slices.DeleteFunc(carried, func(t addressOn) bool { return spelled[t.ip] == "" })
+		if len(targets) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			found := s.askWhoHolds(ctx, cfg, id, targets)
+			if found.holder == "" {
+				return
+			}
+			s.logger.Error("Not placing floating IPs that another host still answers for",
+				"node", id, "count", len(found.held), "error", why, "holder", found.holder)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, address := range found.held {
+				held[spelled[address]] = true
+			}
+		}()
+	}
+	wg.Wait()
+	return held
+}
+
+// addressReport is what asking about a set of addresses established.
+type addressReport struct {
+	held      []string // those another host answered for
+	holder    string   // the first of them, its interface and the MAC, or ""
+	unchecked []string // those nobody could ask about
+	reason    error    // why, for the last of them
+}
+
+// askWhoHolds asks who holds targets, which are about to go up on targetID: from
+// there, and from here for whatever could not be asked about there. What nobody could
+// ask about is logged.
+func (s *Server) askWhoHolds(ctx context.Context, cfg *config.Config, targetID string, targets []addressOn) addressReport {
+	var found addressReport
+	if targetID == cfg.Pulse.LocalNode {
+		found = s.probeAddresses(ctx, targets)
+	} else {
+		found = s.askForAddressHolder(ctx, cfg, targetID, targets)
+		if found.holder != "" {
+			found.holder += ", as seen from " + targetID
+		}
+		if len(found.unchecked) > 0 {
+			s.logger.Warn("The node taking floating IPs could not check whether another host holds them; checking from this node instead",
+				"target", targetID, "unchecked", len(found.unchecked), "error", found.reason)
+			here := s.probeUnchecked(ctx, cfg, found.unchecked, found.reason)
+			here.held = append(here.held, found.held...)
+			here.holder = cmp.Or(found.holder, here.holder)
+			found = here
+		}
+	}
+	if len(found.unchecked) > 0 {
+		s.logger.Warn("Could not check every floating IP for another holder; one may end up on two hosts",
+			"target", targetID, "carried", len(targets), "unchecked", len(found.unchecked), "error", found.reason)
+	}
+	return found
+}
+
 // probeUnchecked asks from this node about the addresses another could not check.
 // Those this node does not carry stay unchecked, for the reason already given.
-func (s *Server) probeUnchecked(ctx context.Context, cfg *config.Config, ips []string, reason error) (string, []string, error) {
+func (s *Server) probeUnchecked(ctx context.Context, cfg *config.Config, ips []string, reason error) addressReport {
 	carried, _ := s.carriedAddresses(cfg, cfg.Pulse.LocalNode)
 	here := slices.DeleteFunc(carried, func(a addressOn) bool { return !slices.Contains(ips, a.ip) })
-	holder, missed, err := s.probeAddresses(ctx, here)
-	if err != nil {
-		reason = err
+	found := s.probeAddresses(ctx, here)
+	if found.reason == nil {
+		found.reason = reason
 	}
-	left := slices.DeleteFunc(ips, func(ip string) bool {
-		return !slices.Contains(missed, ip) &&
-			slices.ContainsFunc(here, func(a addressOn) bool { return a.ip == ip })
-	})
-	return holder, left, reason
+	for _, ip := range ips {
+		if !slices.ContainsFunc(here, func(a addressOn) bool { return a.ip == ip }) {
+			found.unchecked = append(found.unchecked, ip)
+		}
+	}
+	return found
 }
 
 // askForAddressHolder has targetID ask about targets. If it does not answer, all of
@@ -321,7 +403,7 @@ func (s *Server) probeUnchecked(ctx context.Context, cfg *config.Config, ips []s
 // It gets half the time that is left, so that a target that hangs does not use up
 // what this node needs to ask for itself.
 func (s *Server) askForAddressHolder(ctx context.Context, cfg *config.Config, targetID string,
-	targets []addressOn) (holder string, unchecked []string, reason error) {
+	targets []addressOn) addressReport {
 
 	wait := s.demotionTimeout() / 2
 	if deadline, ok := ctx.Deadline(); ok {
@@ -353,12 +435,21 @@ func (s *Server) askForAddressHolder(ctx context.Context, cfg *config.Config, ta
 		return c.Server().FindAddressHolder(ctx, req)
 	}()
 	if err != nil {
-		return "", addressesOf(targets), err
+		return addressReport{unchecked: addressesOf(targets), reason: err}
 	}
-	if len(resp.UncheckedIps) > 0 {
-		reason = fmt.Errorf("%s: %s", targetID, resp.Reason)
+	found := addressReport{held: resp.HeldIps, holder: resp.Holder, unchecked: resp.UncheckedIps}
+	if found.holder != "" && len(found.held) == 0 {
+		// An earlier build stops at the first and names it only in holder. It says
+		// nothing of any other it found held, so all the rest are unchecked.
+		address, _, _ := strings.Cut(found.holder, " ")
+		found.held = []string{address}
+		found.unchecked = slices.DeleteFunc(addressesOf(targets), func(ip string) bool { return ip == address })
+		resp.Reason = cmp.Or(resp.Reason, "on a build that reports only the first holder")
 	}
-	return resp.Holder, resp.UncheckedIps, reason
+	if len(found.unchecked) > 0 {
+		found.reason = fmt.Errorf("%s: %s", targetID, resp.Reason)
+	}
+	return found
 }
 
 func addressesOf(on []addressOn) []string {
@@ -384,18 +475,17 @@ func (s *Server) FindAddressHolder(ctx context.Context, req *rpc.FindAddressHold
 			targets = append(targets, addressOn{on.Iface, ip})
 		}
 	}
-	holder, unchecked, reason := s.probeAddresses(ctx, targets)
-	resp := &rpc.FindAddressHolderResponse{Holder: holder, UncheckedIps: unchecked}
-	if reason != nil {
-		resp.Reason = reason.Error()
+	found := s.probeAddresses(ctx, targets)
+	resp := &rpc.FindAddressHolderResponse{Holder: found.holder, HeldIps: found.held, UncheckedIps: found.unchecked}
+	if found.reason != nil {
+		resp.Reason = found.reason.Error()
 	}
 	return resp, nil
 }
 
 // probeAddresses asks the segments of this node's interfaces whether another host
-// answers for any of targets, and names the first that does. unchecked are those it
-// could not ask about, and reason is why, for the last of them.
-func (s *Server) probeAddresses(ctx context.Context, targets []addressOn) (holder string, unchecked []string, reason error) {
+// answers for any of targets.
+func (s *Server) probeAddresses(ctx context.Context, targets []addressOn) (found addressReport) {
 	check := s.probeAddedIP
 	if check == nil {
 		check = func(iface, ip string) (string, bool, error) {
@@ -406,9 +496,6 @@ func (s *Server) probeAddresses(ctx context.Context, targets []addressOn) (holde
 			return network.AddressHeldElsewhere(iface, ip)
 		}
 	}
-
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
 
 	var (
 		wg sync.WaitGroup
@@ -424,10 +511,12 @@ func (s *Server) probeAddresses(ctx context.Context, targets []addressOn) (holde
 				mu.Lock()
 				switch {
 				case err != nil:
-					unchecked, reason = append(unchecked, t.ip), err
-				case held && holder == "":
-					holder = fmt.Sprintf("%s on %s by %s", t.ip, t.iface, mac)
-					stop()
+					found.unchecked, found.reason = append(found.unchecked, t.ip), err
+				case held:
+					found.held = append(found.held, t.ip)
+					if found.holder == "" {
+						found.holder = fmt.Sprintf("%s on %s by %s", t.ip, t.iface, mac)
+					}
 				}
 				mu.Unlock()
 			}
@@ -447,7 +536,7 @@ feed:
 	wg.Wait()
 
 	if asked < len(targets) {
-		unchecked, reason = append(unchecked, addressesOf(targets[asked:])...), ctx.Err()
+		found.unchecked, found.reason = append(found.unchecked, addressesOf(targets[asked:])...), ctx.Err()
 	}
-	return holder, unchecked, reason
+	return found
 }
