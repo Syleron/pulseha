@@ -69,7 +69,9 @@ Promises, acceptances and the proposer counter are stored in a node-specific
 use a same-directory temporary file, file sync, atomic rename and directory sync;
 the file is owner-readable/writable only. Corrupt/unwritable state disables voting
 rather than granting without durable state. Preserve this file on restart and
-restore it with the node's identity. Credential rotation does not reset it. The
+restore it with the node's identity. Credential rotation does not reset it. A node
+that leaves and joins again under a new id uses that id's own file without a
+restart; the old id's file is kept and applies again if that id returns. The
 last voting epoch supplies a restart floor so reboot does not reuse an older
 slot. This is not durable storage for all configuration or applied cluster state.
 

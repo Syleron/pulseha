@@ -44,19 +44,28 @@ func voteIdentity(cfg *config.Config) string {
 
 // loadVotesLocked is lazy so construction of a non-clustered daemon has no
 // side effects. Test servers set voteStatePath to a file in t.TempDir().
+//
+// The local node's id changes under a running daemon when it leaves a cluster
+// and joins again. Promises belong to the id that made them, so the new id loads
+// its own file and the old one's stays on disk, to bind that id if it returns.
+// Nothing is lost by dropping the copy in memory: every promise is on disk before
+// it is acknowledged, and a failed write is reread just as a restart would.
 func (s *Server) loadVotesLocked(cfg *config.Config) error {
+	identity := voteIdentity(cfg)
+	if s.voteStateID != identity {
+		name := "votes-" + identity + ".json"
+		if s.voteStatePath == "" {
+			s.voteStatePath = filepath.Join(config.CONFIG_DIR, name)
+		} else if s.voteStateID != "" {
+			s.voteStatePath = filepath.Join(filepath.Dir(s.voteStatePath), name)
+		}
+		s.voteStateID, s.voteState, s.voteStateErr = identity, nil, nil
+	}
 	if s.voteStateErr != nil {
 		return s.voteStateErr
 	}
-	identity := voteIdentity(cfg)
 	if s.voteState != nil {
-		if s.voteState.Identity != identity {
-			return fmt.Errorf("voting identity changed; restart required")
-		}
 		return nil
-	}
-	if s.voteStatePath == "" {
-		s.voteStatePath = filepath.Join(config.CONFIG_DIR, "votes-"+identity+".json")
 	}
 	data, err := os.ReadFile(s.voteStatePath)
 	if os.IsNotExist(err) {
@@ -85,12 +94,16 @@ func (s *Server) loadVotesLocked(cfg *config.Config) error {
 		return err
 	}
 	s.voteState = &state
-	s.voteEpochFloor.Store(max(0, state.Epoch-1))
+	// Never lowered: an identity that last voted long ago must not take this
+	// node back to an epoch it has already passed.
+	s.voteEpochFloor.Store(max(s.voteEpochFloor.Load(), state.Epoch-1))
 	return nil
 }
 
 // persistVotesLocked uses a same-directory replacement and syncs both the
-// contents and rename. Any ambiguous failure disables voting until restart.
+// contents and rename. Any ambiguous failure disables voting under
+// this identity until its file is read again: at a restart, or if the node takes
+// another id and later returns to this one.
 func (s *Server) persistVotesLocked() (err error) {
 	defer func() {
 		if err != nil {
