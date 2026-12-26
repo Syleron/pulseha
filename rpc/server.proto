@@ -217,6 +217,8 @@ message FindAddressHolderResponse {
     // Addresses the receiver could not ask about, and why. Not the same as free.
     repeated string unchecked_ips = 2;
     string reason = 3;
+    // Every address that was answered for. holder describes one of them.
+    repeated string held_ips = 4;
 }
 
 // ConfigSync Request/Response

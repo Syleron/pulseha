@@ -42,7 +42,10 @@ These are local observations, independent of the proposer's gossip.
 An IP-redistribution proposal carries
 the JSON list of addresses in `subject`, rather than just their count. A peer
 refuses unknown addresses or addresses still claimed by a member not beyond its
-failure grace period. Generic configuration-change descriptions are not enough
+failure grace period. Before an agreed redistribution is carried out, the coordinator
+has each receiving node ask its segment about the addresses it is to get, if a machine
+that was reset answers at a failed member's address. Those still answered for are left
+out and asked about again on the next pass. Generic configuration-change descriptions are not enough
 to authorize a change, so that proposal type is refused by this new RPC.
 
 Required TLS binds the request's initiator and response's voter to their

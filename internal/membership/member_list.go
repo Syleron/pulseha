@@ -252,30 +252,61 @@ func (m *MemberList) redistributeIPsLocked(failedIPs []string) error {
 		}
 
 	case "active-active":
-		// Calculate IP distribution based on node capacity
-		distribution := m.calculateIPDistribution(failedIPs, availableNodes)
-
-		// Apply the new IP assignments
-		for _, node := range availableNodes {
-			ips := distribution[node.Hostname]
-			if len(ips) == 0 {
-				continue
-			}
-
-			// Merge with the node's existing assignments; MakeActive would
-			// replace them and lose track of IPs the node already hosts.
-			if err := node.AddActiveIPs(ips); err != nil {
-				m.logger.Error("Failed to assign IPs to node", "hostname", node.Hostname, "error", err)
-				// Continue with other nodes even if one fails
-				continue
-			}
-		}
+		m.placeLocked(m.planLocked(failedIPs, availableNodes), availableNodes)
 
 	default:
 		return fmt.Errorf("invalid cluster mode: %s", m.config.Pulse.Mode)
 	}
 
 	return nil
+}
+
+// PlanPlacement decides which node each of ips goes to in active-active, node id to
+// addresses, and places nothing. Place carries it out. Between the two the caller
+// can ask the network about the addresses, which must not be done under the lock.
+func (m *MemberList) PlanPlacement(ips []string) map[string][]string {
+	m.Lock()
+	defer m.Unlock()
+	return m.planLocked(ips, m.getAvailableNodes())
+}
+
+// Place brings plan's addresses up on the nodes it names, except on a node that has
+// become unavailable since. Its addresses stay orphaned for the next pass.
+func (m *MemberList) Place(plan map[string][]string) error {
+	m.Lock()
+	defer m.Unlock()
+	nodes := m.getAvailableNodes()
+	if len(nodes) == 0 {
+		return fmt.Errorf("no available nodes for IP redistribution")
+	}
+	m.placeLocked(plan, nodes)
+	return nil
+}
+
+func (m *MemberList) planLocked(ips []string, nodes []*Member) map[string][]string {
+	byHostname := m.calculateIPDistribution(ips, nodes)
+	plan := make(map[string][]string, len(byHostname))
+	for _, node := range nodes {
+		if ips := byHostname[node.Hostname]; len(ips) > 0 {
+			plan[node.ID] = ips
+		}
+	}
+	return plan
+}
+
+func (m *MemberList) placeLocked(plan map[string][]string, nodes []*Member) {
+	for _, node := range nodes {
+		ips := plan[node.ID]
+		if len(ips) == 0 {
+			continue
+		}
+		// Merge with the node's existing assignments; MakeActive would
+		// replace them and lose track of IPs the node already hosts.
+		if err := node.AddActiveIPs(ips); err != nil {
+			// Continue with other nodes even if one fails
+			m.logger.Error("Failed to assign IPs to node", "hostname", node.Hostname, "error", err)
+		}
+	}
 }
 
 // getAvailableNodes returns a list of nodes that can accept new IPs,

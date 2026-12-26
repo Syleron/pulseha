@@ -35,6 +35,11 @@ type stubServer struct {
 	makePassiveFails bool
 	configReconciles int
 
+	// heldByStranger answers AddressesHeldByStranger, and planned is what it was
+	// asked about.
+	heldByStranger map[string]bool
+	planned        map[string][]string
+
 	// makePassiveDelay stalls each demotion, standing in for the slow peer that
 	// made consolidation take tens of seconds on the health-check tick. Set before
 	// the pass starts and not written afterwards.
@@ -88,6 +93,11 @@ func (s *stubServer) RefreshLocalMonitorExpectedIPs() {}
 func (s *stubServer) RequestConfigReconcile() { s.configReconciles++ }
 
 func (s *stubServer) HandoffInProgress() string { return s.handoff }
+
+func (s *stubServer) AddressesHeldByStranger(plan map[string][]string) map[string]bool {
+	s.planned = plan
+	return s.heldByStranger
+}
 
 func (s *stubServer) BroadcastVoteRequest(sessionID string, voteType, subject, description string,
 	timeoutSeconds int64) error {
