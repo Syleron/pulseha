@@ -194,19 +194,29 @@ message PromoteResponse {
 
 // FindAddressHolder Request/Response
 //
-// Whether any other host answers for a floating IP the receiver carries, asked
-// from the receiver's own interfaces. A node promoting another one past a machine
-// that was reset cannot find that out itself: it may be on other segments, or
-// carry none of the group.
+// Whether any other host answers for the addresses the receiver is about to be
+// given, asked from the receiver's own interfaces. A node promoting another one
+// past a machine that was reset cannot find that out itself: it may be on other
+// segments, or carry none of the group.
 message FindAddressHolderRequest {
     string initiator_id = 1;
     string cluster_token = 2;
+    // Named by the initiator, because it places them from its own config, which
+    // the receiver's may be behind.
+    repeated InterfaceAddresses addresses = 3;
+}
+
+message InterfaceAddresses {
+    string iface = 1;
+    repeated string ips = 2; // without a mask
 }
 
 message FindAddressHolderResponse {
-    // The address, the interface and the MAC that answered. Empty when nobody did,
-    // or when the receiver could not ask, which it logs.
+    // The address, the interface and the MAC that answered. Empty when none did.
     string holder = 1;
+    // Addresses the receiver could not ask about, and why. Not the same as free.
+    repeated string unchecked_ips = 2;
+    string reason = 3;
 }
 
 // ConfigSync Request/Response

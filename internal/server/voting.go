@@ -49,12 +49,12 @@ func votingMembers(cfg *config.Config) []string {
 	return ids
 }
 
-// verifyVoter binds a claimed identity to the certificate in required mode.
+// verifyMember binds a claimed identity to the certificate in required mode.
 // Permissive clusters use their shared secret, and retain that mode's trust
 // limitations: the secret does not distinguish one trusted member from another.
-func verifyVoter(ctx context.Context, cfg *config.Config, id, token string) error {
+func verifyMember(ctx context.Context, cfg *config.Config, id, token string) error {
 	if cfg.Nodes[id] == nil || id == "" {
-		return status.Error(codes.PermissionDenied, "unknown voter")
+		return status.Error(codes.PermissionDenied, "not a member of this cluster")
 	}
 	raw := peerCertificates(ctx)
 	if raw != nil || cfg.Pulse.TLSRequired() {
@@ -64,7 +64,7 @@ func verifyVoter(ctx context.Context, cfg *config.Config, id, token string) erro
 		}
 		actual, err := set.VerifyPeer(raw)
 		if err != nil || actual != id {
-			return status.Error(codes.PermissionDenied, "voter identity does not match certificate")
+			return status.Error(codes.PermissionDenied, "node id does not match certificate")
 		}
 		return nil
 	}
@@ -81,7 +81,7 @@ func (s *Server) RequestVote(ctx context.Context, req *rpc.RequestVoteRequest) (
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
-	if err := verifyVoter(ctx, cfg, req.InitiatorId, req.ClusterToken); err != nil {
+	if err := verifyMember(ctx, cfg, req.InitiatorId, req.ClusterToken); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -370,7 +370,7 @@ func (s *Server) collectVotePhase(ctx context.Context, cfg *config.Config, req *
 					return
 				}
 				if cfg.Pulse.TLSRequired() {
-					if err := verifyVoter(peer.NewContext(ctx, &remote), cfg, id, ""); err != nil {
+					if err := verifyMember(peer.NewContext(ctx, &remote), cfg, id, ""); err != nil {
 						return
 					}
 				}

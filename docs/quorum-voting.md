@@ -29,8 +29,9 @@ cluster, or holds a certificate no member has. A mismatch alone is not enough,
 because a member that missed a token rotation refuses the same way. The promoting
 node then has the node being promoted ask its own segment (ARP, or neighbour
 discovery for IPv6) whether any host still answers for the floating IPs, and does not
-promote if one does, unless forced. If that node cannot be asked, as on an older
-build, the promoting node asks from its own interfaces instead.
+promote if one does, unless forced. Whatever that node could not check, or all of it
+if it does not answer in time or is on an older build, the promoting node asks about
+from its own interfaces.
 A two-node cluster whose peer has a new certificate promotes without asking. An
 address that cannot be asked about does not hold the promotion and is logged.
 These are local observations, independent of the proposer's gossip.

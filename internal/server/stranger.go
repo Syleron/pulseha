@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,54 +150,149 @@ func noteUnnamedCertificate(creds *tls.Config) *atomic.Bool {
 	return unnamed
 }
 
+// addressOn is a floating IP, without its mask, and the interface it goes on.
+type addressOn struct{ iface, ip string }
+
+// carriedAddresses lists the floating IPs nodeID carries, and how many the cluster
+// has in all.
+func (s *Server) carriedAddresses(cfg *config.Config, nodeID string) (carried []addressOn, configured int) {
+	s.RLock()
+	defer s.RUnlock()
+	for _, ips := range cfg.Groups {
+		configured += len(ips)
+	}
+	node := cfg.Nodes[nodeID]
+	if node == nil {
+		return nil, configured
+	}
+	for iface, groups := range node.IPGroups {
+		for _, group := range groups {
+			for _, ip := range cfg.Groups[group] {
+				address, _, _ := strings.Cut(ip, "/")
+				carried = append(carried, addressOn{iface, address})
+			}
+		}
+	}
+	return carried, configured
+}
+
 // addressHeldAgainst reports a host that still answers for a floating IP targetID is
 // about to take, or nil.
+//
+// Only for a promotion past a stranger. An ordinary failover must not ask: its
+// previous holder is expected to answer until the announcement lands (see
+// network.AddressHeldElsewhere). A stranger is different, because the machine is
+// up and nobody can order it to let go.
 //
 // The target is asked, not this node's own segments. The target is where the
 // addresses go up, and this node may be on other segments or carry none of the
 // group. The target does check for itself once it is told to promote, but by then
-// this node is already placing the addresses on it.
+// this node is already placing the addresses on it. Whatever the target could not
+// check, or all of it if it did not answer, is asked about from here: this node's
+// segments are then the best evidence there is.
 //
-// A target that cannot be asked is most likely on a build without the call. This
-// node's own segments are then the best evidence there is.
+// Only a positive answer counts. An address nobody could ask about does not hold
+// the promotion: with arping missing it would otherwise leave the group dark for
+// good, which is the worse of the two (ADR-0002). It is logged, whatever the
+// reason: the probe failed, ctx ran out, the interface is not there, or the target
+// carries none of the group.
 func (s *Server) addressHeldAgainst(ctx context.Context, cfg *config.Config, targetID string) error {
-	holder, asked := "", false
-	if node := cfg.Nodes[targetID]; node != nil && targetID != cfg.Pulse.LocalNode {
-		var err error
-		if holder, err = s.askForAddressHolder(ctx, cfg, node); err != nil {
-			s.logger.Warn("Could not ask the node being promoted whether another host holds a floating IP; asking from this node instead",
-				"target", targetID, "error", err)
-		} else {
-			asked = true
+	targets, configured := s.carriedAddresses(cfg, targetID)
+
+	var holder string
+	var unchecked []string
+	var reason error
+	if targetID == cfg.Pulse.LocalNode {
+		holder, unchecked, reason = s.probeAddresses(ctx, targets)
+	} else if len(targets) > 0 {
+		holder, unchecked, reason = s.askForAddressHolder(ctx, cfg, targetID, targets)
+		if holder != "" {
+			holder += ", as seen from " + targetID
+		} else if len(unchecked) > 0 {
+			s.logger.Warn("The node being promoted could not check whether another host holds its floating IPs; checking from this node instead",
+				"target", targetID, "unchecked", len(unchecked), "error", reason)
+			holder, unchecked, reason = s.probeUnchecked(ctx, cfg, unchecked, reason)
 		}
 	}
-	if !asked {
-		holder = s.findAddressHolder(ctx)
+	if holder != "" {
+		return fmt.Errorf("%w: %s", errFloatingIPAnswered, holder)
 	}
-	if holder == "" {
-		return nil
+	if len(unchecked) > 0 || configured > 0 && len(targets) == 0 {
+		s.logger.Warn("Could not check every floating IP for another holder before promoting; one may end up on two hosts",
+			"target", targetID, "configured", configured, "carried", len(targets),
+			"unchecked", len(unchecked), "error", reason)
 	}
-	if asked {
-		holder += ", as seen from " + targetID
-	}
-	return fmt.Errorf("%w: %s", errFloatingIPAnswered, holder)
+	return nil
 }
 
-func (s *Server) askForAddressHolder(ctx context.Context, cfg *config.Config, node *config.Node) (string, error) {
-	c, err := client.New()
+// probeUnchecked asks from this node about the addresses another could not check.
+// Those this node does not carry stay unchecked, for the reason already given.
+func (s *Server) probeUnchecked(ctx context.Context, cfg *config.Config, ips []string, reason error) (string, []string, error) {
+	carried, _ := s.carriedAddresses(cfg, cfg.Pulse.LocalNode)
+	here := slices.DeleteFunc(carried, func(a addressOn) bool { return !slices.Contains(ips, a.ip) })
+	holder, missed, err := s.probeAddresses(ctx, here)
 	if err != nil {
-		return "", err
+		reason = err
 	}
-	defer c.Close()
-	if err := s.dialPeer(c, node.IP, node.Port); err != nil {
-		return "", err
+	left := slices.DeleteFunc(ips, func(ip string) bool {
+		return !slices.Contains(missed, ip) &&
+			slices.ContainsFunc(here, func(a addressOn) bool { return a.ip == ip })
+	})
+	return holder, left, reason
+}
+
+// askForAddressHolder has targetID ask about targets. If it does not answer, all of
+// them are unchecked.
+//
+// It gets half the time that is left, so that a target that hangs does not use up
+// what this node needs to ask for itself.
+func (s *Server) askForAddressHolder(ctx context.Context, cfg *config.Config, targetID string,
+	targets []addressOn) (holder string, unchecked []string, reason error) {
+
+	wait := s.demotionTimeout() / 2
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = time.Until(deadline) / 2
 	}
-	resp, err := c.Server().FindAddressHolder(ctx, &rpc.FindAddressHolderRequest{
-		InitiatorId: cfg.Pulse.LocalNode, ClusterToken: cfg.Pulse.ClusterToken})
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+
+	req := &rpc.FindAddressHolderRequest{InitiatorId: cfg.Pulse.LocalNode, ClusterToken: cfg.Pulse.ClusterToken}
+	byIface := make(map[string]*rpc.InterfaceAddresses)
+	for _, t := range targets {
+		if byIface[t.iface] == nil {
+			byIface[t.iface] = &rpc.InterfaceAddresses{Iface: t.iface}
+			req.Addresses = append(req.Addresses, byIface[t.iface])
+		}
+		byIface[t.iface].Ips = append(byIface[t.iface].Ips, t.ip)
+	}
+
+	resp, err := func() (*rpc.FindAddressHolderResponse, error) {
+		c, err := client.New()
+		if err != nil {
+			return nil, err
+		}
+		defer c.Close()
+		node := cfg.Nodes[targetID]
+		if err := s.dialPeer(c, node.IP, node.Port); err != nil {
+			return nil, err
+		}
+		return c.Server().FindAddressHolder(ctx, req)
+	}()
 	if err != nil {
-		return "", err
+		return "", addressesOf(targets), err
 	}
-	return resp.Holder, nil
+	if len(resp.UncheckedIps) > 0 {
+		reason = fmt.Errorf("%s: %s", targetID, resp.Reason)
+	}
+	return resp.Holder, resp.UncheckedIps, reason
+}
+
+func addressesOf(on []addressOn) []string {
+	ips := make([]string, len(on))
+	for i, a := range on {
+		ips[i] = a.ip
+	}
+	return ips
 }
 
 // FindAddressHolder answers a member that is about to promote this node.
@@ -205,26 +301,27 @@ func (s *Server) FindAddressHolder(ctx context.Context, req *rpc.FindAddressHold
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
-	if err := verifyVoter(ctx, cfg, req.InitiatorId, req.ClusterToken); err != nil {
+	if err := verifyMember(ctx, cfg, req.InitiatorId, req.ClusterToken); err != nil {
 		return nil, err
 	}
-	return &rpc.FindAddressHolderResponse{Holder: s.findAddressHolder(ctx)}, nil
+	var targets []addressOn
+	for _, on := range req.Addresses {
+		for _, ip := range on.Ips {
+			targets = append(targets, addressOn{on.Iface, ip})
+		}
+	}
+	holder, unchecked, reason := s.probeAddresses(ctx, targets)
+	resp := &rpc.FindAddressHolderResponse{Holder: holder, UncheckedIps: unchecked}
+	if reason != nil {
+		resp.Reason = reason.Error()
+	}
+	return resp, nil
 }
 
-// findAddressHolder asks the segment whether any host answers for a floating IP
-// this node carries, and names the first that does, or returns "".
-//
-// Only for a promotion past a stranger. An ordinary failover must not ask: its
-// previous holder is expected to answer until the announcement lands (see
-// network.AddressHeldElsewhere). A stranger is different, because the machine is
-// up and nobody can order it to let go.
-//
-// Only a positive answer counts. An address that could not be asked about does
-// not hold the promotion: with arping missing it would otherwise leave the group
-// dark for good, which is the worse of the two (ADR-0002). It is logged, whatever
-// the reason: the probe failed, ctx ran out, the interface is not here, or this node
-// carries none of the group.
-func (s *Server) findAddressHolder(ctx context.Context) string {
+// probeAddresses asks the segments of this node's interfaces whether another host
+// answers for any of targets, and names the first that does. unchecked are those it
+// could not ask about, and reason is why, for the last of them.
+func (s *Server) probeAddresses(ctx context.Context, targets []addressOn) (holder string, unchecked []string, reason error) {
 	check := s.probeAddedIP
 	if check == nil {
 		check = func(iface, ip string) (string, bool, error) {
@@ -236,48 +333,26 @@ func (s *Server) findAddressHolder(ctx context.Context) string {
 		}
 	}
 
-	type target struct{ iface, ip string }
-	var targets []target
-	configured := 0
-	s.RLock()
-	for _, ips := range s.config.Groups {
-		configured += len(ips)
-	}
-	if local := s.config.Nodes[s.config.Pulse.LocalNode]; local != nil {
-		for iface, groups := range local.IPGroups {
-			for _, group := range groups {
-				for _, ip := range s.config.Groups[group] {
-					address, _, _ := strings.Cut(ip, "/")
-					targets = append(targets, target{iface, address})
-				}
-			}
-		}
-	}
-	s.RUnlock()
-
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 
 	var (
-		wg      sync.WaitGroup
-		mu      pulselock.Mutex
-		found   string
-		unknown int
-		lastErr error
+		wg sync.WaitGroup
+		mu pulselock.Mutex
 	)
-	queue := make(chan target)
+	queue := make(chan addressOn)
 	for range min(addressProbeWorkers, len(targets)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for t := range queue {
-				holder, held, err := check(t.iface, t.ip)
+				mac, held, err := check(t.iface, t.ip)
 				mu.Lock()
 				switch {
 				case err != nil:
-					unknown, lastErr = unknown+1, err
-				case held && found == "":
-					found = fmt.Sprintf("%s on %s by %s", t.ip, t.iface, holder)
+					unchecked, reason = append(unchecked, t.ip), err
+				case held && holder == "":
+					holder = fmt.Sprintf("%s on %s by %s", t.ip, t.iface, mac)
 					stop()
 				}
 				mu.Unlock()
@@ -297,11 +372,8 @@ feed:
 	close(queue)
 	wg.Wait()
 
-	nothingCarried := configured > 0 && len(targets) == 0
-	if found == "" && (unknown > 0 || asked < len(targets) || nothingCarried) {
-		s.logger.Warn("Could not check every floating IP for another holder before promoting; one may end up on two hosts",
-			"configured", configured, "carried_here", len(targets), "not_asked", len(targets)-asked,
-			"failed", unknown, "error", lastErr)
+	if asked < len(targets) {
+		unchecked, reason = append(unchecked, addressesOf(targets[asked:])...), ctx.Err()
 	}
-	return found
+	return holder, unchecked, reason
 }
