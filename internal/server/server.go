@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -7644,6 +7645,12 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		"configReceived", jResp.ClusterConfig != nil,
 		"configSize", len(jResp.ClusterConfig))
 
+	// Before this node takes the id, and so before it can vote under it. A failure
+	// does not undo a join the cluster has already accepted.
+	if err := s.barEarlierVotes(jResp.NodeId, configMembers(jResp.ClusterConfig)); err != nil {
+		s.logger.Warn("INITIATE_JOIN: could not record which epochs this node already voted in", "error", err)
+	}
+
 	// If target returned full cluster config, sync it locally
 	if jResp.ClusterConfig != nil {
 		s.logger.Info("INITIATE_JOIN: Received cluster config from target, syncing locally")
@@ -7715,9 +7722,27 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	for id, m := range s.memberList.MembersSnapshot() {
 		states[id] = m.GetStatus()
 	}
+	// Votes are loaded first, so that the epoch published is past any this machine
+	// voted in under an earlier id. Otherwise it would refuse its peers' epoch.
+	if cfg, err := s.voteConfig(); err == nil {
+		if _, err := s.votingEpoch(cfg); err != nil {
+			s.logger.Warn("INITIATE_JOIN: voting state unavailable; this node cannot vote", "error", err)
+		}
+	}
 	_ = s.broadcastNextEpoch(states)
 
 	return &rpc.InitiateJoinResponse{Success: true, Message: "join initiated"}, nil
+}
+
+// configMembers returns the node ids a config payload names.
+func configMembers(payload []byte) []string {
+	var cfg struct {
+		Nodes map[string]json.RawMessage `json:"nodes"`
+	}
+	if json.Unmarshal(payload, &cfg) != nil {
+		return nil
+	}
+	return slices.Collect(maps.Keys(cfg.Nodes))
 }
 
 // preflightBind verifies that we can bind a TCP listener on the given ip:port

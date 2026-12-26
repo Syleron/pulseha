@@ -398,3 +398,119 @@ func TestDuplicateNodesAreResolvedTheSameWayEveryTime(t *testing.T) {
 		})
 	}
 }
+
+// One machine is one vote per epoch, whatever it is called.
+func TestARejoinedNodeDoesNotVoteTwiceInAnEpoch(t *testing.T) {
+	for _, restarted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same process", true: "restarted"}[restarted], func(t *testing.T) {
+			s := newVotingServer(t, "a")
+			dir := t.TempDir()
+			s.voteStatePath = filepath.Join(dir, votesFile(voteIdentity(s.config)))
+			if resp := prepare(t, s, "a", 1); !resp.Granted {
+				t.Fatal(resp)
+			}
+			epoch := s.GetClusterEpoch() + 1
+
+			if restarted {
+				s = newVotingServer(t, "a")
+				s.voteStatePath = filepath.Join(dir, votesFile(voteIdentityOf("z")))
+			}
+			if err := s.barEarlierVotes("z", []string{"b", "c", "z"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.GetClusterEpoch(); got != epoch-1 {
+				t.Errorf("recording the bar moved the epoch to %d; the join's config sync would look old", got)
+			}
+			rejoinAs(t, s, "z")
+			r := nodeProposal(s, "b", 9)
+			r.MemberIds, r.Epoch, r.Phase = votingMembers(s.config), epoch, "prepare"
+			resp, err := s.RequestVote(context.Background(), r)
+			if err != nil || resp.Granted {
+				t.Fatalf("voted in epoch %d under both ids: %v %v", epoch, resp, err)
+			}
+			if resp := prepare(t, s, "b", 1); !resp.Granted || resp.Epoch != epoch+1 {
+				t.Fatalf("cannot vote in the next epoch: %v", resp)
+			}
+			// The first promise fixes the electorate, as in any other epoch.
+			state, err := readVotes(filepath.Join(dir, votesFile(voteIdentityOf("z"))), voteIdentityOf("z"))
+			if err != nil || !slices.Equal(state.Electorate, votingMembers(s.config)) {
+				t.Fatalf("electorate not recorded: %+v %v", state, err)
+			}
+		})
+	}
+}
+
+func TestEarlierVotesThatDoNotBindTheNewID(t *testing.T) {
+	setup := func(t *testing.T, electorate ...string) (*Server, string) {
+		s := newVotingServer(t, "a")
+		dir := t.TempDir()
+		s.voteStatePath = filepath.Join(dir, votesFile(voteIdentity(s.config)))
+		old := newVotes(voteIdentityOf("old"))
+		old.Epoch, old.Electorate = 5000, electorate
+		if err := writeVotes(filepath.Join(dir, votesFile(old.Identity)), old); err != nil {
+			t.Fatal(err)
+		}
+		return s, dir
+	}
+	epochOf := func(t *testing.T, dir, id string) int64 {
+		t.Helper()
+		state, err := readVotes(filepath.Join(dir, votesFile(voteIdentityOf(id))), voteIdentityOf(id))
+		if os.IsNotExist(err) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.Epoch
+	}
+	t.Run("another cluster", func(t *testing.T) {
+		s, dir := setup(t, "old", "x", "y", "z")
+		if err := s.barEarlierVotes("z", []string{"b", "c", "z"}); err != nil || epochOf(t, dir, "z") != 0 {
+			t.Fatalf("epoch %d, err %v", epochOf(t, dir, "z"), err)
+		}
+	})
+	t.Run("members unknown", func(t *testing.T) {
+		s, dir := setup(t, "old", "x", "y")
+		if err := s.barEarlierVotes("z", nil); err != nil || epochOf(t, dir, "z") != 5001 {
+			t.Fatalf("epoch %d, err %v", epochOf(t, dir, "z"), err)
+		}
+	})
+	t.Run("an unreadable file", func(t *testing.T) {
+		s, dir := setup(t, "b", "old")
+		if err := os.WriteFile(filepath.Join(dir, votesFile("bad")), []byte("broken"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.barEarlierVotes("z", []string{"b"}); err != nil || epochOf(t, dir, "z") != 5001 {
+			t.Fatalf("epoch %d, err %v", epochOf(t, dir, "z"), err)
+		}
+	})
+	t.Run("the same id returning keeps newer promises", func(t *testing.T) {
+		s, dir := setup(t, "b", "old")
+		s.voteEpochFloor.Store(6000)
+		if resp := prepare(t, s, "a", 7); !resp.Granted {
+			t.Fatal(resp)
+		}
+		if err := s.barEarlierVotes("a", []string{"b"}); err != nil || epochOf(t, dir, "a") != 6001 {
+			t.Fatalf("epoch %d, err %v", epochOf(t, dir, "a"), err)
+		}
+		if resp := prepare(t, s, "b", 6); resp.Granted || resp.PromisedBallot != 7 {
+			t.Fatalf("broke its promise: %v", resp)
+		}
+	})
+	t.Run("the same id returning after voting under another", func(t *testing.T) {
+		s, _ := setup(t, "b", "old")
+		if resp := prepare(t, s, "a", 7); !resp.Granted {
+			t.Fatal(resp)
+		}
+		if err := s.barEarlierVotes("a", []string{"b"}); err != nil {
+			t.Fatal(err)
+		}
+		if resp := prepare(t, s, "b", 1); resp.Epoch == 5001 || resp.Granted {
+			// The first request loads the file and is refused for its old epoch.
+			t.Fatalf("voted at epoch %d", resp.Epoch)
+		}
+		if resp := prepare(t, s, "b", 1); !resp.Granted || resp.Epoch != 5001 {
+			t.Fatalf("cannot vote in the next epoch: %v", resp)
+		}
+	})
+}

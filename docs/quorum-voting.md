@@ -27,10 +27,10 @@ runs another cluster at a member's address. It counts as a failed probe once it 
 shown not to be the member: it refuses as a different node id in a different
 cluster, or holds a certificate no member has. A mismatch alone is not enough,
 because a member that missed a token rotation refuses the same way. The promoting
-node then asks its segment (ARP) whether any host still answers for the floating
+node then asks its segment (ARP, or neighbour discovery for IPv6) whether any host still answers for the floating
 IPs, and does not promote if one does, unless forced. A two-node cluster whose
 peer has a new certificate promotes without asking. An address that cannot be
-asked about, including any IPv6 address, does not hold the promotion and is logged.
+asked about does not hold the promotion and is logged.
 These are local observations, independent of the proposer's gossip.
 
 An IP-redistribution proposal carries
@@ -71,7 +71,9 @@ the file is owner-readable/writable only. Corrupt/unwritable state disables voti
 rather than granting without durable state. Preserve this file on restart and
 restore it with the node's identity. Credential rotation does not reset it. A node
 that leaves and joins again under a new id uses that id's own file without a
-restart; the old id's file is kept and applies again if that id returns. The
+restart; the old id's file is kept and applies again if that id returns. The new
+id does not vote in any epoch the machine voted in under an earlier id in the same
+cluster, so one machine cannot be counted twice. The
 last voting epoch supplies a restart floor so reboot does not reuse an older
 slot. This is not durable storage for all configuration or applied cluster state.
 
