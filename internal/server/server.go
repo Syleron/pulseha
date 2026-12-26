@@ -7185,6 +7185,54 @@ func (s *Server) ResyncNetwork(ctx context.Context, req *rpc.ResyncNetworkReques
 	return &rpc.ResyncNetworkResponse{Success: true, Message: "network resynced"}, nil
 }
 
+// assignBeforePlacing adds ips to this node's own assignments in active-active, and
+// returns those that were not there already, which are the ones to take back if they
+// do not come up. In active-passive the assignments decide nothing, and it does nothing.
+//
+// It also makes a Passive or Unknown node Active: being given an address is what that
+// means in this mode, and the monitor drops any address added to a node that is not.
+// A node in maintenance stays there; a bring-up must not promote it.
+func (s *Server) assignBeforePlacing(ips []string) (added []string) {
+	cfg := s.currentConfig()
+	if cfg.Pulse.Mode != "active-active" {
+		return nil
+	}
+	local := s.memberList.GetMemberByID(cfg.Pulse.LocalNode)
+	if local == nil {
+		return nil
+	}
+	var promoted bool
+	local.UpdateClaim(func(current membership.Claim) (membership.Claim, bool) {
+		added, promoted = nil, false
+		for _, ip := range ips {
+			if !slices.Contains(current.ActiveIPs, ip) {
+				added = append(added, ip)
+			}
+		}
+		if len(ips) > 0 && (current.Status == membership.StatusPassive || current.Status == membership.StatusUnknown) {
+			current.Status = membership.StatusActive
+			promoted = true
+		}
+		return current.WithAddresses(ips...), len(added) > 0 || promoted
+	})
+	// Outside the closure, so nothing but the claim itself happens with the lock held.
+	if promoted {
+		s.logger.Info("BringUpIP: Transitioned local node to Active for active-active mode")
+	}
+	return added
+}
+
+// intersect returns the entries of a that are also in b.
+func intersect(a, b []string) []string {
+	var both []string
+	for _, x := range a {
+		if slices.Contains(b, x) {
+			both = append(both, x)
+		}
+	}
+	return both
+}
+
 // BringUpIP implements the Server.BringUpIP RPC for remote IP assignment
 func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIpResponse, error) {
 	if err := ctx.Err(); err != nil {
@@ -7224,6 +7272,13 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	// Still before the placement below, where the per-address call was: the
 	// expectation has to exist before the address does, or the netlink watcher's
 	// restore path and the enforce pass disagree about whether it belongs here.
+	//
+	// In active-active that expectation is this node's own assignment list, not the
+	// cache AddExpectedIPs writes: the pass it wakes re-derives the cache from the
+	// list. So the list comes first, with the status, as it does in Member.AddActiveIPs. Recorded only
+	// after the addresses were up, it lost to that pass every time, and a node given
+	// a failed peer's address took it straight down again.
+	assigned := s.assignBeforePlacing(normalized)
 	s.ipMonitor.AddExpectedIPs(req.Iface, normalized)
 
 	// One snapshot for the whole request, so an address this node already holds on
@@ -7324,63 +7379,31 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	// placement remains recorded and can be retried without rolling back ownership.
 	if len(failed) > 0 {
 		s.rollBackUnverifiedAdditions(req.Iface, failed)
+		s.recordVerifiedIPs(s.currentConfig().Pulse.LocalNode, intersect(assigned, failed), false)
 	}
 
-	// In active-active mode: if the local node is Passive/Unknown, this BringUpIP
-	// call means the coordinator has assigned these IPs to us. Transition to
-	// Active so the ENFORCE loop doesn't immediately strip the IPs back off.
-	if s.config.Pulse.Mode == "active-active" && len(verified) > 0 {
-		localID, err := s.config.GetLocalNodeUUID()
-		if err == nil {
-			localMember := s.memberList.GetMemberByID(localID)
-			if localMember != nil {
-				var promoted bool
-				localMember.UpdateClaim(func(current membership.Claim) (membership.Claim, bool) {
-					// Only from Passive or Unknown. A node the operator has put
-					// in maintenance must not be promoted by an incoming
-					// bring-up, and one already Active needs no transition.
-					if current.Status == membership.StatusPassive || current.Status == membership.StatusUnknown {
-						current.Status = membership.StatusActive
-						promoted = true
-					}
-					// The normalized forms, not the raw request: this list is what
-					// IPMonitor.deriveExpectedIPs matches against the configured group
-					// to decide what this node is still expected to hold, so an entry
-					// spelled differently there is an entry that expectation misses.
-					return current.WithAddresses(verified...), true
-				})
-				// Logged after the decision returns, so nothing but the claim
-				// itself happens with the member lock held.
-				if promoted {
-					s.logger.Info("BringUpIP: Transitioned local node to Active for active-active mode")
-				}
+	// Deliberately no refreshLocalMonitorExpectedIPs() here. That call was defect
+	// #64's whole-share re-place, and it was this handler calling it on *every*
+	// request that made the flood: the function rescans the node's entire expected
+	// share against the kernel and issues a fresh s.BringUpIP for everything it finds
+	// missing, which re-enters this handler. So a one-address bring-up arriving mid-
+	// convergence turned into a 62-address bring-up — run 32's node-4 took 17 requests
+	// for the 62 addresses that were already its share plus 14 single-address ones, and
+	// the load rejected five correctly batched requests from #37's new batcher with
+	// DeadlineExceeded. Both the 62s and the 1s were this site, at different points in
+	// convergence; there is no per-address caller of BringUpIP to find.
+	//
+	// Nothing is lost by dropping it. AddExpectedIPs above already woke the enforce
+	// pass exactly once, and that pass does the same job strictly better: in
+	// active-active it re-derives the expectation set from this node's own assignments
+	// rather than trusting whoever wrote the cache last, takes one interface snapshot
+	// for the whole pass, and places what is missing with placeMissingFloatingIPs. Role
+	// transitions still refresh — SetMode, Promote, MakePassive, ConfigSync and the
+	// election paths all call it — and the 30s periodic reconcile backs all of them up.
 
-				// Deliberately no refreshLocalMonitorExpectedIPs() here. That call
-				// was defect #64's whole-share re-place, and it was this handler
-				// calling it on *every* request that made the flood: the function
-				// rescans the node's entire expected share against the kernel and
-				// issues a fresh s.BringUpIP for everything it finds missing, which
-				// re-enters this handler. So a one-address bring-up arriving mid-
-				// convergence turned into a 62-address bring-up — run 32's node-4
-				// took 17 requests for the 62 addresses that were already its share
-				// plus 14 single-address ones, and the load rejected five correctly
-				// batched requests from #37's new batcher with DeadlineExceeded.
-				// Both the 62s and the 1s were this site, at different points in
-				// convergence; there is no per-address caller of BringUpIP to find.
-				//
-				// Nothing is lost by dropping it. AddExpectedIPs above already woke
-				// the enforce pass exactly once, and that pass does the same job
-				// strictly better: in active-active it re-derives the expectation
-				// set from this node's own assignments rather than trusting whoever
-				// wrote the cache last, takes one interface snapshot for the whole
-				// pass, and places what is missing with placeMissingFloatingIPs.
-				// Role transitions still refresh — SetMode, Promote, MakePassive,
-				// ConfigSync and the election paths all call it — and the 30s
-				// periodic reconcile backs all of them up.
-			}
-		}
-	}
-
+	// The normalized forms, not the raw request: IPMonitor.deriveExpectedIPs matches
+	// this list against the configured group, so an entry spelled differently here is
+	// an entry that expectation misses.
 	s.recordVerifiedIPs(s.currentConfig().Pulse.LocalNode, verified, true)
 	if err := ctx.Err(); err != nil {
 		return nil, err

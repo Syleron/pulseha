@@ -667,6 +667,14 @@ func (m *IPMonitor) releaseUnassignedIPs(localID string, expectations map[string
 	}
 
 	surplus := surplusFloatingIPs(configured, expectations, locate)
+	// The expectations are older than the inventory, and an address assigned and
+	// brought up between the two looks unassigned. Assignments are recorded before
+	// the address goes up, so reading them again now settles it.
+	if cfg.Pulse.Mode == "active-active" {
+		if local := m.members.GetMemberByID(localID); local != nil {
+			surplus = withoutAssigned(surplus, local.GetActiveIPs())
+		}
+	}
 	for iface, ips := range surplus {
 		m.logger.Warn("ENFORCE: releasing floating IPs this node is no longer assigned",
 			"iface", iface, "count", len(ips))
