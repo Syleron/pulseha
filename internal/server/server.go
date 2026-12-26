@@ -2157,6 +2157,20 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 		endHandoff := s.beginHandoff(targetNodeID)
 		defer endHandoff()
 
+		// Asked before anything is demoted, so that refusing leaves everything as it was.
+		heldCtx, cancelHeld := context.WithTimeout(context.Background(), s.demotionTimeout())
+		held := s.addressHeldPastActive(heldCtx, s.currentConfig(), prevActiveID, targetNodeID)
+		cancelHeld()
+		if held != nil && !forceDemote {
+			s.logger.Error("PROMOTE_ASYNC: Aborting promotion - another host answers for a floating IP the current active does not carry",
+				"current_active", prevActiveID, "target", targetNodeID, "error", held)
+			return
+		}
+		if held != nil {
+			s.logger.Warn("PROMOTE_ASYNC: Forced promotion although another host answers for a floating IP; both may now hold it",
+				"current_active", prevActiveID, "target", targetNodeID, "error", held)
+		}
+
 		demoteResp, demoteErr := s.MakePassive(context.Background(), &rpc.MakePassiveRequest{NodeId: prevActiveID, HandoffTo: targetNodeID})
 		if demoteErr == nil && (demoteResp == nil || !demoteResp.Success) {
 			demoteErr = fmt.Errorf("demotion not confirmed: %v", demoteResp)

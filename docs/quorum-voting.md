@@ -32,6 +32,9 @@ discovery for IPv6) whether any host still answers for the floating IPs, and doe
 promote if one does, unless forced. Whatever that node could not check, or all of it
 if it does not answer in time or is on an older build, the promoting node asks about
 from its own interfaces.
+The same is asked before taking over from a live Active that does not carry all of
+those floating IPs, about the ones it does not carry. An election prefers a node that
+carries floating IPs over one that carries none.
 A two-node cluster whose peer has a new certificate promotes without asking. An
 address that cannot be asked about does not hold the promotion and is logged.
 These are local observations, independent of the proposer's gossip.
