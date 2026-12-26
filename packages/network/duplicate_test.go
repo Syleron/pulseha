@@ -13,10 +13,11 @@ import (
 // carry.
 func TestDuplicateProbeCommandIsADADProbe(t *testing.T) {
 	for _, ip := range []string{"172.16.73.43", "172.16.73.43/24", "::ffff:172.16.73.43"} {
-		name, args, probe, err := duplicateProbeCommand("ens35", ip)
-		if err != nil || !probe {
-			t.Fatalf("%s: probe=%v err=%v, want a probe", ip, probe, err)
+		target, err := parseTargetIP(ip)
+		if err != nil {
+			t.Fatal(err)
 		}
+		name, args := duplicateProbeCommand("ens35", target)
 		if name != "arping" {
 			t.Fatalf("%s: binary %q, want arping", ip, name)
 		}
@@ -27,20 +28,11 @@ func TestDuplicateProbeCommandIsADADProbe(t *testing.T) {
 	}
 }
 
-// The kernel runs duplicate address detection on an IPv6 address itself, and
-// arping cannot ask about one.
-func TestDuplicateProbeCommandSkipsIPv6(t *testing.T) {
-	for _, ip := range []string{"fd00::43", "fd00::43/64"} {
-		_, _, probe, err := duplicateProbeCommand("ens35", ip)
-		if err != nil || probe {
-			t.Fatalf("%s: probe=%v err=%v, want no probe and no error", ip, probe, err)
+func TestProbeAddressRejectsAnUnparseableAddress(t *testing.T) {
+	for _, ip := range []string{"not-an-address", "fd00::43/200", ""} {
+		if _, held, err := ProbeAddress("ens35", ip); err == nil || held {
+			t.Fatalf("%q: held=%v err=%v, want an error", ip, held, err)
 		}
-	}
-}
-
-func TestDuplicateProbeCommandRejectsAnUnparseableAddress(t *testing.T) {
-	if _, _, probe, err := duplicateProbeCommand("ens35", "not-an-address"); err == nil || probe {
-		t.Fatalf("probe=%v err=%v, want an error and no probe", probe, err)
 	}
 }
 

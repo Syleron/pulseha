@@ -17,12 +17,11 @@ const solicitInterval = 500 * time.Millisecond
 // address, and any host that holds target answers.
 //
 // It uses a packet socket because an interface that carries only floating IPs may
-// have no IPv6 address to ask from, link-local included. It then asks from the
-// unspecified address, and the answer goes to every node on the segment.
+// have no IPv6 address to ask from, link-local included, or IPv6 turned off. See
+// linkLocalOf for what it asks from then.
 //
-// A link-local address is used when there is one. To a host that is just bringing
-// target up, a question from the unspecified address means a duplicate, and its
-// kernel would refuse the address; that host ignores an ordinary question.
+// A host that is still bringing target up does not answer, so target is reported
+// free. That host is not disturbed by the question (see neighbourSolicitation).
 func solicitNeighbour(iface string, target net.IP) (holder string, held bool, err error) {
 	defer func() {
 		if err != nil {
@@ -53,13 +52,6 @@ func solicitNeighbour(iface string, target net.IP) (holder string, held bool, er
 	if err := unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, advertisementsOnly()); err != nil {
 		return "", false, err
 	}
-	// The answer to the unspecified address goes to ff02::1, which an interface
-	// without IPv6 has not asked its card to receive.
-	allNodes := unix.PacketMreq{Ifindex: int32(ifi.Index), Type: unix.PACKET_MR_MULTICAST, Alen: 6,
-		Address: [8]byte{0x33, 0x33, 0, 0, 0, 1}}
-	if err := unix.SetsockoptPacketMreq(fd, unix.SOL_PACKET, unix.PACKET_ADD_MEMBERSHIP, &allNodes); err != nil {
-		return "", false, err
-	}
 	const etherTypeIPv6 = unix.ETH_P_IPV6>>8 | unix.ETH_P_IPV6&0xff<<8 // network order
 	if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: etherTypeIPv6, Ifindex: ifi.Index}); err != nil {
 		return "", false, err
@@ -68,7 +60,7 @@ func solicitNeighbour(iface string, target net.IP) (holder string, held bool, er
 	to := &unix.SockaddrLinklayer{Protocol: etherTypeIPv6, Ifindex: ifi.Index, Halen: 6}
 	group := solicitedNodeGroup(target)
 	copy(to.Addr[:], []byte{0x33, 0x33, group[12], group[13], group[14], group[15]})
-	request := neighbourSolicitation(linkLocalOf(addrs), target, ifi.HardwareAddr)
+	request := neighbourSolicitation(linkLocalOf(addrs, ifi.HardwareAddr), target, ifi.HardwareAddr)
 
 	buf := make([]byte, 1500)
 	start := time.Now()

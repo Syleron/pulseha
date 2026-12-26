@@ -18,12 +18,30 @@ func TestNeighbourSolicitationNamesTheTargetAndTheSender(t *testing.T) {
 	if len(msg) != 32 || msg[0] != 135 || !net.IP(msg[8:24]).Equal(target) || msg[24] != 1 || msg[25] != 1 || msg[31] != 9 {
 		t.Errorf("message = %x", msg)
 	}
+}
 
-	// RFC 4861 4.3: no link-layer option from the unspecified address. A receiver
-	// drops the packet if it has one.
-	pkt = neighbourSolicitation(nil, target, net.HardwareAddr{2, 0, 0, 0, 0, 9})
-	if len(pkt) != 64 || pkt[5] != 24 || !net.IP(pkt[8:24]).Equal(net.IPv6unspecified) || icmpv6Checksum(pkt) != 0 {
-		t.Errorf("packet with no source = %x", pkt)
+// The question is never asked from the unspecified address: see neighbourSolicitation.
+func TestTheQuestionAlwaysHasALinkLocalSource(t *testing.T) {
+	mac := net.HardwareAddr{0x00, 0x50, 0x56, 0x8c, 0xe5, 0x3a}
+	cidr := func(s string) net.Addr {
+		ip, ipNet, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &net.IPNet{IP: ip, Mask: ipNet.Mask}
+	}
+	for _, tc := range []struct {
+		name  string
+		addrs []net.Addr
+		want  string
+	}{
+		{"its own", []net.Addr{cidr("2001:db8::1/64"), cidr("fe80::9/64")}, "fe80::9"},
+		{"no address", nil, "fe80::250:56ff:fe8c:e53a"},
+		{"no link-local address", []net.Addr{cidr("169.254.1.1/16"), cidr("2001:db8::1/64")}, "fe80::250:56ff:fe8c:e53a"},
+	} {
+		if got := linkLocalOf(tc.addrs, mac).String(); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
+		}
 	}
 }
 

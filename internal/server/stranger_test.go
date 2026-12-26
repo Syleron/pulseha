@@ -476,7 +476,7 @@ func TestAddressesThatCannotBeCheckedAreLogged(t *testing.T) {
 		{"all checked", []string{"10.0.0.1/24"}, map[string][]string{"eth0": {"group"}}, free, false},
 		{"IPv6 checked too", []string{"10.0.0.1/24", "2001:db8::1/64"}, map[string][]string{"eth0": {"group"}}, free, false},
 		{"probe failed", []string{"2001:db8::1/64"}, map[string][]string{"eth0": {"group"}}, func(string, string) (string, bool, error) {
-			return "", false, errors.New("no link-local address")
+			return "", false, errors.New("the interface is down")
 		}, true},
 		{"group not carried here", []string{"10.0.0.1/24"}, nil, free, true},
 		{"no such interface", []string{"10.0.0.1/24"}, map[string][]string{"eth-none": {"group"}}, nil, true},

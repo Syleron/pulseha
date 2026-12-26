@@ -20,14 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os/exec"
 	"regexp"
 	"strings"
 	"time"
 )
 
-// duplicateProbeWait is how long arping listens for an answer, in whole seconds
-// because that is the unit its -w takes.
+// duplicateProbeWait is how long a probe listens for an answer, in whole seconds
+// because that is the unit arping's -w takes. solicitNeighbour listens as long.
 //
 // This is the price of the check and it is paid on every address that is new to
 // the configuration, so it is as short as arping allows. A host on the same
@@ -45,9 +46,7 @@ const duplicateProbeTimeout = 5 * time.Second
 var arpReplyMAC = regexp.MustCompile(`\[([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\]`)
 
 // duplicateProbeCommand returns the argv that asks iface's segment whether any
-// host answers for ip, and probe=false when there is nothing to ask.
-//
-// IPv4 only: ARP cannot ask about an IPv6 address, which solicitNeighbour does.
+// host answers for target, which must be IPv4. solicitNeighbour asks about IPv6.
 //
 // `-D` is the RFC 5227 probe: the sender address is 0.0.0.0, so it works on an
 // interface that holds no address in the subnet, which is the usual state of an
@@ -57,20 +56,10 @@ var arpReplyMAC = regexp.MustCompile(`\[([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\]
 // the deadline.
 //
 // Kept pure, like announceCommand, so the argv is testable without a network.
-func duplicateProbeCommand(iface, ip string) (name string, args []string, probe bool, err error) {
-	target, err := parseTargetIP(ip)
-	if err != nil {
-		return "", nil, false, err
-	}
-	if target == nil {
-		return "", nil, false, errors.New("invalid IP address: " + ip)
-	}
-	if target.To4() == nil {
-		return "", nil, false, nil
-	}
+func duplicateProbeCommand(iface string, target net.IP) (name string, args []string) {
 	return "arping", []string{
 		"-D", "-f", "-c", "2", "-w", fmt.Sprint(duplicateProbeWait), "-I", iface, target.String(),
-	}, true, nil
+	}
 }
 
 // interpretDuplicateProbe turns arping -D's result into an answer.
@@ -100,17 +89,17 @@ func interpretDuplicateProbe(output string, exitCode int, runErr error) (holder 
 // node's own addresses. AddressHeldElsewhere is the one to call for the question
 // "is this address somebody else's".
 func ProbeAddress(iface, ip string) (holder string, held bool, err error) {
-	name, args, probe, err := duplicateProbeCommand(iface, ip)
+	target, err := parseTargetIP(ip)
 	if err != nil {
 		return "", false, err
 	}
-	if !probe {
-		target, err := parseTargetIP(ip)
-		if err != nil {
-			return "", false, err
-		}
+	if target == nil {
+		return "", false, errors.New("invalid IP address: " + ip)
+	}
+	if target.To4() == nil {
 		return solicitNeighbour(iface, target)
 	}
+	name, args := duplicateProbeCommand(iface, target)
 	if _, err := requireAnnouncer(name); err != nil {
 		return "", false, err
 	}
