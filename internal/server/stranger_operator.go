@@ -17,8 +17,10 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -39,54 +41,83 @@ const removalCheckLimit = 12 * time.Second
 // and the next election or redistribution takes the addresses. So the removal waits
 // until the machine has let go. A member that is down, or up and still a member, is
 // removed as it always was.
+//
+// The two-node exception is not made here or below. It keeps a failover from being held
+// up, and an operator can overrule this.
 func (s *Server) whyNotRemove(ctx context.Context, id string) error {
 	cfg := s.currentConfig()
-	node := cfg.Nodes[id]
-	if node == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, min(s.demotionTimeout(), removalCheckLimit))
+	checking, cancel := context.WithTimeout(ctx, min(s.demotionTimeout(), removalCheckLimit))
 	defer cancel()
-	why := s.strangerAtAddressOf(ctx, cfg, id, node)
-	if why == nil {
-		return nil
+	strangers := s.strangersAmong(checking, cfg, s.otherMembers(cfg), false)
+	if strangers[id] != nil {
+		if err := s.stillHeldPast(checking, cfg, strangers, s.unservedAddresses(cfg, strangers), cfg.Pulse.LocalNode); err != nil {
+			return err
+		}
 	}
-	return s.stillHeldBy(ctx, cfg, why, s.unservedAddresses(cfg, id), s.membersToAsk(cfg, cfg.Pulse.LocalNode, id))
+	return interrupted(ctx)
 }
 
 // whyNotConsolidate is the same question for a switch to active-passive, which puts
 // every address on one node: those of a member that was reset too, though active-active
-// has been leaving them alone.
-func (s *Server) whyNotConsolidate(ctx context.Context) error {
+// has been leaving them alone. It returns the node it asked about, which has to be the
+// one that gets them.
+func (s *Server) whyNotConsolidate(ctx context.Context) (target *membership.Member, why error) {
 	cfg := s.currentConfig()
 	_, electedNode := s.convergenceMetadata()
-	target := membership.ConsolidationTarget(s.memberList.MembersSnapshot(), electedNode)
+	target = membership.ConsolidationTarget(s.memberList.MembersSnapshot(), electedNode)
 	if target == nil {
-		return nil
+		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.demotionTimeout())
+	checking, cancel := context.WithTimeout(ctx, s.demotionTimeout())
 	defer cancel()
-	why := s.findStranger(ctx, cfg)
-	if why == nil {
-		return nil
+	// All of them, not only those marked Unknown: a reset takes a few seconds to be
+	// noticed, and until then the member's claim still stands.
+	strangers := s.strangersAmong(checking, cfg, s.otherMembers(cfg), false)
+	if err := strangers[target.ID]; err != nil {
+		return target, fmt.Errorf("it would put every floating IP there, but %w. Try again once that node is shown as Unknown", err)
 	}
-	carried, _ := s.carriedAddresses(cfg, target.ID)
-	taking := addressesOf(carried)
-	unserved := slices.DeleteFunc(s.unservedAddresses(cfg, ""), func(ip string) bool { return !slices.Contains(taking, ip) })
-	return s.stillHeldBy(ctx, cfg, why, unserved, s.membersToAsk(cfg, target.ID, ""))
+	if len(strangers) > 0 {
+		carried, _ := s.carriedAddresses(cfg, target.ID)
+		taking := addressesOf(carried)
+		unserved := slices.DeleteFunc(s.unservedAddresses(cfg, strangers), func(ip string) bool { return !slices.Contains(taking, ip) })
+		if err := s.stillHeldPast(checking, cfg, strangers, unserved, target.ID); err != nil {
+			return target, err
+		}
+	}
+	return target, interrupted(ctx)
+}
+
+// interrupted returns an error if ctx, the caller's own, is done. The check then ends
+// early with everything unchecked, which on its own would let the change go ahead after
+// the operator gave up on it. Running out of the time allowed for the check does not
+// count.
+func interrupted(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("the command ended before it was known whether another machine holds the floating IPs: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) otherMembers(cfg *config.Config) []string {
+	var others []string
+	for id := range s.memberList.MembersSnapshot() {
+		if id != cfg.Pulse.LocalNode {
+			others = append(others, id)
+		}
+	}
+	return others
 }
 
 // unservedAddresses lists, without their masks, the floating IPs no healthy member
-// other than leaving serves. The rest need no asking about: the member serving one
-// answers for it, and would be taken for another holder.
-func (s *Server) unservedAddresses(cfg *config.Config, leaving string) []string {
+// serves. The rest need no asking about: the member serving one answers for it, and
+// would be taken for another holder. What is on record for a stranger does not count.
+func (s *Server) unservedAddresses(cfg *config.Config, strangers map[string]error) []string {
 	s.RLock()
 	activePassive := cfg.Pulse.Mode == "active-passive"
 	var all []string
 	for _, ips := range cfg.Groups {
 		for _, ip := range ips {
-			address, _, _ := strings.Cut(ip, "/")
-			all = append(all, address)
+			all = append(all, withoutMask(ip))
 		}
 	}
 	s.RUnlock()
@@ -94,12 +125,11 @@ func (s *Server) unservedAddresses(cfg *config.Config, leaving string) []string 
 	served := make(map[string]bool)
 	for id, m := range s.memberList.MembersSnapshot() {
 		claim := m.Claim()
-		if id == leaving || claim.Status == membership.StatusUnknown {
+		if strangers[id] != nil || claim.Status == membership.StatusUnknown {
 			continue
 		}
 		for _, ip := range claim.ActiveIPs {
-			address, _, _ := strings.Cut(ip, "/")
-			served[address] = true
+			served[withoutMask(ip)] = true
 		}
 		// An elected Active's claim can be without addresses. It has all it carries.
 		if activePassive && claim.Status == membership.StatusActive {
@@ -112,39 +142,34 @@ func (s *Server) unservedAddresses(cfg *config.Config, leaving string) []string 
 	return slices.DeleteFunc(all, func(ip string) bool { return served[ip] })
 }
 
-// membersToAsk lists the healthy members, first before the rest, without leaving.
-func (s *Server) membersToAsk(cfg *config.Config, first, leaving string) []string {
-	ask := []string{first}
+// stillHeldPast asks the healthy members whether another host answers for ips, and
+// returns an error naming those that are held. They are asked in turn, askFirst before
+// the rest, each about those it carries that no member before it could check.
+//
+// An address nobody could check does not count as held (ADR-0002), and is logged. One
+// that no member carries cannot be placed, so it is not asked about.
+func (s *Server) stillHeldPast(ctx context.Context, cfg *config.Config, strangers map[string]error, ips []string, askFirst string) error {
+	var rest []string
 	for id, m := range s.memberList.MembersSnapshot() {
-		if id != first && id != leaving && cfg.Nodes[id] != nil && m.GetStatus() != membership.StatusUnknown {
-			ask = append(ask, id)
+		if id != askFirst && strangers[id] == nil && cfg.Nodes[id] != nil && m.GetStatus() != membership.StatusUnknown {
+			rest = append(rest, id)
 		}
 	}
-	slices.Sort(ask[1:])
-	return ask
-}
+	slices.Sort(rest)
 
-// stillHeldBy asks members in turn whether another host answers for ips, each about
-// those it carries that no member before it could check, and returns an error naming
-// those that are held. An address nobody could check does not count as held (ADR-0002),
-// and is logged. One that no member carries cannot be placed, so it is not asked about.
-func (s *Server) stillHeldBy(ctx context.Context, cfg *config.Config, why error, ips, members []string) error {
 	var held, unchecked []string
+	var holder string
 	var reason error
 	left := ips
-	for _, id := range members {
+	for _, id := range append([]string{askFirst}, rest...) {
 		carried, _ := s.carriedAddresses(cfg, id)
 		targets := slices.DeleteFunc(carried, func(t addressOn) bool { return !slices.Contains(left, t.ip) })
 		if len(targets) == 0 {
 			continue
 		}
-		var found addressReport
-		if id == cfg.Pulse.LocalNode {
-			found = s.probeAddresses(ctx, targets)
-		} else {
-			found = s.askForAddressHolder(ctx, cfg, id, targets)
-		}
+		found := s.askMember(ctx, cfg, id, targets)
 		held = append(held, found.held...)
+		holder = cmp.Or(holder, found.holder)
 		asked := addressesOf(targets)
 		done := func(ip string) bool { return slices.Contains(asked, ip) && !slices.Contains(found.unchecked, ip) }
 		left = slices.DeleteFunc(slices.Clone(left), done)
@@ -153,14 +178,19 @@ func (s *Server) stillHeldBy(ctx context.Context, cfg *config.Config, why error,
 			reason = found.reason
 		}
 	}
-	if len(held) > 0 {
-		slices.Sort(held)
-		return fmt.Errorf("%w, and that machine or another still answers for %s", why, strings.Join(slices.Compact(held), ", "))
+
+	var why []string
+	for _, id := range slices.Sorted(maps.Keys(strangers)) {
+		why = append(why, strangers[id].Error())
 	}
 	if len(unchecked) > 0 {
 		slices.Sort(unchecked)
-		s.logger.Warn("Could not check every floating IP for another holder; one may end up on two hosts",
-			"unchecked", len(slices.Compact(unchecked)), "stranger", why, "error", reason)
+		s.logger.Warn(notAllChecked, "unchecked", len(slices.Compact(unchecked)), "stranger", strings.Join(why, "; "), "error", reason)
 	}
-	return nil
+	if len(held) == 0 {
+		return nil
+	}
+	slices.Sort(held)
+	return fmt.Errorf("%s; and another machine still answers for %s (%s). Take them down on the machine that holds them first, "+
+		"or they would be up on two", strings.Join(why, "; "), strings.Join(slices.Compact(held), ", "), holder)
 }

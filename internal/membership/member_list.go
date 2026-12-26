@@ -213,18 +213,7 @@ func (m *MemberList) UpdateConfig(cfg *config.Config) {
 		"total_members", len(m.Members))
 }
 
-// RedistributeIPs handles redistribution of failed IPs to healthy nodes
-func (m *MemberList) RedistributeIPs(failedIPs []string) error {
-	m.Lock()
-	defer m.Unlock()
-
-	return m.redistributeIPsLocked(failedIPs)
-}
-
-// redistributeIPsLocked is RedistributeIPs' body, split out because the member
-// list lock is not reentrant and RemoveMember redistributes while already
-// holding it — calling the exported method there deadlocked the daemon on every
-// removal of a node that still held addresses.
+// redistributeIPsLocked places a removed member's IPs on healthy nodes.
 //
 // Requires m.Lock() held.
 func (m *MemberList) redistributeIPsLocked(failedIPs []string) error {
@@ -282,7 +271,7 @@ func (m *MemberList) Place(plan map[string][]string) error {
 		return fmt.Errorf("the cluster is no longer active-active")
 	}
 	for id, ips := range plan {
-		plan[id] = m.unclaimedLocked(ips, "")
+		plan[id] = m.unclaimedLocked(ips)
 	}
 	nodes := m.getAvailableNodes()
 	if len(nodes) == 0 {
@@ -648,7 +637,6 @@ func (m *MemberList) RemoveMember(id string) error {
 	// clears what a failed member held once it has placed it elsewhere, so the record
 	// here can be of addresses another member serves by now.
 	if held := m.unclaimedLocked(member.GetActiveIPs(), member.ID); len(held) > 0 {
-		// The locked variant, because this already holds the member list lock.
 		if err := m.redistributeIPsLocked(held); err != nil {
 			m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
 		}
@@ -661,13 +649,13 @@ func (m *MemberList) RemoveMember(id string) error {
 	return nil
 }
 
-// unclaimedLocked returns those of ips that no member other than except claims.
+// unclaimedLocked returns those of ips that no member claims, not counting except.
 //
 // Requires m.Lock() held.
-func (m *MemberList) unclaimedLocked(ips []string, except string) []string {
+func (m *MemberList) unclaimedLocked(ips []string, except ...string) []string {
 	claimed := make(map[string]bool)
 	for id, member := range m.Members {
-		if id == except {
+		if slices.Contains(except, id) {
 			continue
 		}
 		for _, ip := range member.GetActiveIPs() {

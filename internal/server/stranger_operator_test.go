@@ -74,6 +74,7 @@ func TestANodeIsNotRemovedWhileItsResetMachineHoldsAnAddress(t *testing.T) {
 		{name: "nobody Active, held", mode: "active-passive", a: passive, b: passive, here: answersFor(one, two), held: []string{one, two}},
 		{name: "the reset is not noticed yet", mode: "active-active", a: active(one + "/24"), b: active(), here: answersFor(one, two), c: active(two + "/24"), held: []string{two}},
 		{name: "nobody Active, free", mode: "active-passive", a: passive, b: passive, here: answersFor()},
+		{name: "on record for a member that is down", mode: "active-active", a: active(one + "/24"), b: membership.Claim{Status: membership.StatusUnknown, ActiveIPs: []string{two + "/24"}}, here: answersFor(one, two), held: []string{two}},
 		// The Active answers for all it carries, and is not another holder.
 		{name: "served by an elected Active", mode: "active-passive", a: passive, b: active(), here: answersFor(one, two)},
 		{name: "one left with the reset machine", mode: "active-active", a: active(one + "/24"), b: active(), here: answersFor(one, two), held: []string{two}},
@@ -172,6 +173,121 @@ func TestSwitchingToActiveActiveWithNoActivePlacesNothingItself(t *testing.T) {
 	for _, id := range []string{"a", "b"} {
 		if claim := s.memberList.GetMemberByID(id).Claim(); claim.Status != membership.StatusPassive || len(claim.ActiveIPs) != 0 {
 			t.Errorf("%s was given %v by the switch", id, claim)
+		}
+	}
+}
+
+// A check cut short leaves everything unchecked, which on its own does not refuse.
+func TestAnInterruptedCheckChangesNothing(t *testing.T) {
+	passive := membership.Claim{Status: membership.StatusPassive}
+	active := membership.Claim{Status: membership.StatusActive}
+	// The operator gives up while the first address is being asked about.
+	giveUp := func(cancel func()) probeFunc {
+		return func(string, string) (string, bool, error) {
+			cancel()
+			return "", false, context.Canceled
+		}
+	}
+
+	t.Run("removal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := newResetMemberCluster(t, "active-passive", passive, passive, giveUp(cancel), cannotAsk, true)
+		if resp, err := s.Leave(ctx, &rpc.LeaveRequest{NodeId: "c"}); err != nil || resp.Success {
+			t.Errorf("Leave = %v, %v; want a refusal", resp, err)
+		}
+		if s.memberList.GetMemberByID("c") == nil {
+			t.Error("c was removed")
+		}
+	})
+	t.Run("mode switch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := newResetMemberCluster(t, "active-active", active, active, giveUp(cancel), cannotAsk, true)
+		if resp, err := s.SetMode(ctx, &rpc.SetModeRequest{Mode: "active-passive"}); err != nil || resp.Success {
+			t.Errorf("SetMode = %v, %v; want a refusal", resp, err)
+		}
+		if mode := s.currentConfig().Pulse.Mode; mode != "active-active" {
+			t.Errorf("mode = %s", mode)
+		}
+	})
+}
+
+// A reset takes a few seconds to be noticed. Until then the member still counts as
+// Active, with its addresses, and can be the node the switch would choose.
+func TestTheModeSwitchDoesNotTrustAnUnnoticedReset(t *testing.T) {
+	const one, two = "10.0.0.1/24", "10.0.0.2/24"
+	active := func(ips ...string) membership.Claim {
+		return membership.Claim{Status: membership.StatusActive, ActiveIPs: ips}
+	}
+	for _, tc := range []struct {
+		name    string
+		a, c    membership.Claim
+		probe   probeFunc
+		message string
+	}{
+		{"it still holds one", active(one), active(two), answersFor("10.0.0.2"), "10.0.0.2"},
+		{"it would be given the group", active(), active(one, two), answersFor(), "Try again"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newResetMemberCluster(t, "active-active", tc.a, active(), tc.probe, answersFor(), true)
+			s.memberList.GetMemberByID("c").SetClaim(tc.c)
+
+			resp, err := s.SetMode(context.Background(), &rpc.SetModeRequest{Mode: "active-passive"})
+
+			if err != nil || resp.Success || !strings.Contains(resp.Message, tc.message) {
+				t.Errorf("SetMode = %v, %v; want a refusal with %q", resp, err, tc.message)
+			}
+		})
+	}
+}
+
+// The node that gets the group has to be the one that was asked about it.
+func TestTheModeIsNotSwitchedIfAnotherNodeWouldNowTakeTheGroup(t *testing.T) {
+	active := func(ips ...string) membership.Claim {
+		return membership.Claim{Status: membership.StatusActive, ActiveIPs: ips}
+	}
+	var s *Server
+	moveToB := func(string, string) (string, bool, error) {
+		s.memberList.GetMemberByID("a").SetClaim(active())
+		s.memberList.GetMemberByID("b").SetClaim(active("10.0.0.1/24"))
+		return "", false, nil
+	}
+	s = newResetMemberCluster(t, "active-active", active("10.0.0.1/24"), active(), moveToB, answersFor(), true)
+
+	resp, err := s.SetMode(context.Background(), &rpc.SetModeRequest{Mode: "active-passive"})
+
+	if err != nil || resp.Success || s.currentConfig().Pulse.Mode != "active-active" {
+		t.Errorf("SetMode = %v, %v, mode %s; want a refusal", resp, err, s.currentConfig().Pulse.Mode)
+	}
+}
+
+// Failing over past such a peer is not held up (ADR-0002), but a removal can wait.
+func TestATwoNodeClusterDoesNotRemoveAReimagedPeerThatHoldsAnAddress(t *testing.T) {
+	passive := membership.Claim{Status: membership.StatusPassive}
+	s := newResetMemberCluster(t, "active-passive", passive, passive, answersFor("10.0.0.1"), answersFor(), false)
+	delete(s.config.Nodes, "b")
+	s.memberList.ForgetMember("b")
+	putResetNodeAt(t, s, "c", "c-reset", resetNewCertificate)
+
+	if why := s.findStranger(context.Background(), s.config); why != nil {
+		t.Errorf("a failover would be held up: %v", why)
+	}
+	if err := s.whyNotRemove(context.Background(), "c"); err == nil || !strings.Contains(err.Error(), "10.0.0.1") {
+		t.Errorf("err = %v, want it to name the held address", err)
+	}
+}
+
+// With two reset machines nobody can tell from here which one holds it, so the
+// refusal must not send the operator only to the one being removed.
+func TestTheRefusalNamesEveryResetMachine(t *testing.T) {
+	passive := membership.Claim{Status: membership.StatusPassive}
+	s := newResetMemberCluster(t, "active-passive", passive, passive, answersFor("10.0.0.1"), answersFor(), true)
+	putResetNodeAt(t, s, "b", "b-reset", resetPlaintext)
+
+	err := s.whyNotRemove(context.Background(), "c")
+
+	for _, want := range []string{"b-reset", "c-reset", "10.0.0.1", "02:42:ac:11:00:02"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to mention %s", err, want)
 		}
 	}
 }

@@ -119,7 +119,9 @@ func TestRedistributeIPsSnapshotsMemberStateUnderLock(t *testing.T) {
 	for n := 0; n < 300; n++ {
 		// Errors are irrelevant here — these members have no node config, so
 		// the bring-up fails past the point being exercised.
-		_ = ml.RedistributeIPs([]string{"10.0.0.1/24", "10.0.0.2/24"})
+		ml.Lock()
+		_ = ml.redistributeIPsLocked([]string{"10.0.0.1/24", "10.0.0.2/24"})
+		ml.Unlock()
 	}
 
 	close(stop)

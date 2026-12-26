@@ -49,6 +49,8 @@ import (
 // asking in turn would hold a 200-address group dark for over three minutes.
 const addressProbeWorkers = 32
 
+const notAllChecked = "Could not check every floating IP for another holder; one may end up on two hosts"
+
 // errFloatingIPAnswered is addressHeldAgainst's positive answer.
 var errFloatingIPAnswered = errors.New("a floating IP is still answered for")
 
@@ -157,6 +159,11 @@ func noteUnnamedCertificate(creds *tls.Config) *atomic.Bool {
 // addressOn is a floating IP, without its mask, and the interface it goes on.
 type addressOn struct{ iface, ip string }
 
+func withoutMask(ip string) string {
+	address, _, _ := strings.Cut(ip, "/")
+	return address
+}
+
 // carriedAddresses lists the floating IPs nodeID carries, and how many the cluster
 // has in all.
 func (s *Server) carriedAddresses(cfg *config.Config, nodeID string) (carried []addressOn, configured int) {
@@ -172,8 +179,7 @@ func (s *Server) carriedAddresses(cfg *config.Config, nodeID string) (carried []
 	for iface, groups := range node.IPGroups {
 		for _, group := range groups {
 			for _, ip := range cfg.Groups[group] {
-				address, _, _ := strings.Cut(ip, "/")
-				carried = append(carried, addressOn{iface, address})
+				carried = append(carried, addressOn{iface, withoutMask(ip)})
 			}
 		}
 	}
@@ -240,32 +246,50 @@ func (s *Server) addressHeldPastActive(ctx context.Context, cfg *config.Config, 
 }
 
 // findStranger asks the machines at the addresses of the unreachable members who
-// they are, all at once, and reports one that is a stranger. except are not asked.
+// they are, and reports one that is a stranger. except are not asked.
 func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ...string) error {
-	found := make(chan error)
-	asked := 0
+	var unreachable []string
 	for id, m := range s.memberList.MembersSnapshot() {
-		node := cfg.Nodes[id]
-		if node == nil || slices.Contains(except, id) || m.GetStatus() != membership.StatusUnknown {
-			continue
-		}
-		asked++
-		go func() {
-			found <- s.strangerAtAddressOf(ctx, cfg, id, node)
-		}()
-	}
-	var why error
-	for range asked {
-		if err := <-found; err != nil {
-			why = err
+		if m.GetStatus() == membership.StatusUnknown && !slices.Contains(except, id) {
+			unreachable = append(unreachable, id)
 		}
 	}
-	return why
+	for _, why := range s.strangersAmong(ctx, cfg, unreachable, len(votingMembers(cfg)) < 3) {
+		return why
+	}
+	return nil
 }
 
-// strangerAtAddressOf asks the machine at member id's address who it is, and reports
-// why it is a stranger, or nil if it is not shown to be one.
-func (s *Server) strangerAtAddressOf(ctx context.Context, cfg *config.Config, id string, node *config.Node) error {
+// strangersAmong asks the machines at the addresses of ids who they are, all at once,
+// and returns why each that is a stranger is one, by member id.
+//
+// passUnavailable makes the two-node exception confirmPeerReleasedIPs makes (ADR-0002):
+// a machine whose certificate this node refuses is then not taken for a stranger.
+func (s *Server) strangersAmong(ctx context.Context, cfg *config.Config, ids []string, passUnavailable bool) map[string]error {
+	strangers := make(map[string]error)
+	var mu pulselock.Mutex
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		node := cfg.Nodes[id]
+		if node == nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if why := s.strangerAtAddressOf(ctx, cfg, id, node, passUnavailable); why != nil {
+				mu.Lock()
+				defer mu.Unlock()
+				strangers[id] = why
+			}
+		}()
+	}
+	wg.Wait()
+	return strangers
+}
+
+// strangerAtAddressOf is strangersAmong for one member.
+func (s *Server) strangerAtAddressOf(ctx context.Context, cfg *config.Config, id string, node *config.Node, passUnavailable bool) error {
 	// Most are simply down, and a machine that drops packets would otherwise hold
 	// this up for the whole health-check timeout.
 	probe, err := net.DialTimeout("tcp", net.JoinHostPort(utils.SanitizeIPv6(node.IP), node.Port), incumbentDialTimeout)
@@ -284,8 +308,7 @@ func (s *Server) strangerAtAddressOf(ctx context.Context, cfg *config.Config, id
 		return nil
 	}
 	reply, err := s.askPeerHealth(ctx, c, cfg)
-	// The two-node exception confirmPeerReleasedIPs makes (ADR-0002).
-	if status.Code(err) == codes.Unavailable && len(votingMembers(cfg)) < 3 {
+	if passUnavailable && status.Code(err) == codes.Unavailable {
 		return nil
 	}
 	return s.strangerAt(cfg, id, reply, err, unnamed)
@@ -321,8 +344,7 @@ func (s *Server) AddressesHeldByStranger(plan map[string][]string) map[string]bo
 		carried, _ := s.carriedAddresses(cfg, id)
 		spelled := make(map[string]string, len(ips)) // without its mask, as planned
 		for _, ip := range ips {
-			address, _, _ := strings.Cut(ip, "/")
-			spelled[address] = ip
+			spelled[withoutMask(ip)] = ip
 		}
 		targets := slices.DeleteFunc(carried, func(t addressOn) bool { return spelled[t.ip] == "" })
 		if len(targets) == 0 {
@@ -360,26 +382,30 @@ type addressReport struct {
 // there, and from here for whatever could not be asked about there. What nobody could
 // ask about is logged.
 func (s *Server) askWhoHolds(ctx context.Context, cfg *config.Config, targetID string, targets []addressOn) addressReport {
-	var found addressReport
-	if targetID == cfg.Pulse.LocalNode {
-		found = s.probeAddresses(ctx, targets)
-	} else {
-		found = s.askForAddressHolder(ctx, cfg, targetID, targets)
-		if found.holder != "" {
-			found.holder += ", as seen from " + targetID
-		}
-		if len(found.unchecked) > 0 {
-			s.logger.Warn("The node taking floating IPs could not check whether another host holds them; checking from this node instead",
-				"target", targetID, "unchecked", len(found.unchecked), "error", found.reason)
-			here := s.probeUnchecked(ctx, cfg, found.unchecked, found.reason)
-			here.held = append(here.held, found.held...)
-			here.holder = cmp.Or(found.holder, here.holder)
-			found = here
-		}
+	found := s.askMember(ctx, cfg, targetID, targets)
+	if targetID != cfg.Pulse.LocalNode && len(found.unchecked) > 0 {
+		s.logger.Warn("The node taking floating IPs could not check whether another host holds them; checking from this node instead",
+			"target", targetID, "unchecked", len(found.unchecked), "error", found.reason)
+		here := s.probeUnchecked(ctx, cfg, found.unchecked, found.reason)
+		here.held = append(here.held, found.held...)
+		here.holder = cmp.Or(found.holder, here.holder)
+		found = here
 	}
 	if len(found.unchecked) > 0 {
-		s.logger.Warn("Could not check every floating IP for another holder; one may end up on two hosts",
+		s.logger.Warn(notAllChecked,
 			"target", targetID, "carried", len(targets), "unchecked", len(found.unchecked), "error", found.reason)
+	}
+	return found
+}
+
+// askMember asks about targets from member id's interfaces, this node's own included.
+func (s *Server) askMember(ctx context.Context, cfg *config.Config, id string, targets []addressOn) addressReport {
+	if id == cfg.Pulse.LocalNode {
+		return s.probeAddresses(ctx, targets)
+	}
+	found := s.askForAddressHolder(ctx, cfg, id, targets)
+	if found.holder != "" {
+		found.holder += ", as seen from " + id
 	}
 	return found
 }
