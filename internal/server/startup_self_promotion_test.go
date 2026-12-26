@@ -112,7 +112,7 @@ func newSelfPromotionServer(t *testing.T, role rpc.MemberStatusEnum) (*Server, *
 func TestStep1bDoesNotDemoteAnIncumbentThatReportsActive(t *testing.T) {
 	s, peer := newSelfPromotionServer(t, rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE)
 
-	released, _, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer)
+	released, _, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal)
 
 	if released {
 		t.Error("released = true for a peer that reports itself Active")
@@ -134,7 +134,7 @@ func TestStep1bStillConfirmsTheReleaseOfAnIncumbentThatIsNotActive(t *testing.T)
 	} {
 		s, peer := newSelfPromotionServer(t, role)
 
-		released, _, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer)
+		released, _, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal)
 
 		if !released || err != nil {
 			t.Errorf("role %v: released=%v err=%v, want a confirmed release", role, released, err)
