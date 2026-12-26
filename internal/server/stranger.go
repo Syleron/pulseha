@@ -44,14 +44,10 @@ import (
 	"github.com/syleron/pulseha/rpc"
 )
 
-// addressProbeWorkers is how many addresses are asked about at once before a
-// promotion past a stranger. A free address costs the probe its full second, so
+// addressProbeWorkers is how many addresses are asked about at once before they are
+// placed past a stranger. A free address costs the probe its full second, so
 // asking in turn would hold a 200-address group dark for over three minutes.
 const addressProbeWorkers = 32
-
-// strangerDialTimeout bounds how long findStranger waits for a connection. The same as
-// a voter allows an incumbent; a member's machine is on the local network.
-const strangerDialTimeout = 300 * time.Millisecond
 
 // errFloatingIPAnswered is addressHeldAgainst's positive answer.
 var errFloatingIPAnswered = errors.New("a floating IP is still answered for")
@@ -258,7 +254,7 @@ func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ..
 			found <- func() error {
 				// Most are simply down, and a machine that drops packets would
 				// otherwise hold this up for the whole health-check timeout.
-				probe, err := net.DialTimeout("tcp", net.JoinHostPort(utils.SanitizeIPv6(node.IP), node.Port), strangerDialTimeout)
+				probe, err := net.DialTimeout("tcp", net.JoinHostPort(utils.SanitizeIPv6(node.IP), node.Port), incumbentDialTimeout)
 				if err != nil {
 					return nil
 				}
@@ -443,10 +439,12 @@ func (s *Server) askForAddressHolder(ctx context.Context, cfg *config.Config, ta
 	}
 	found := addressReport{held: resp.HeldIps, holder: resp.Holder, unchecked: resp.UncheckedIps}
 	if found.holder != "" && len(found.held) == 0 {
-		// An earlier build stops at the first and names it only in holder. The rest
-		// are among the unchecked.
+		// An earlier build stops at the first and names it only in holder. It says
+		// nothing of any other it found held, so all the rest are unchecked.
 		address, _, _ := strings.Cut(found.holder, " ")
 		found.held = []string{address}
+		found.unchecked = slices.DeleteFunc(addressesOf(targets), func(ip string) bool { return ip == address })
+		resp.Reason = cmp.Or(resp.Reason, "on a build that reports only the first holder")
 	}
 	if len(found.unchecked) > 0 {
 		found.reason = fmt.Errorf("%s: %s", targetID, resp.Reason)

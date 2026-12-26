@@ -75,8 +75,9 @@ type ServerReference interface {
 	AnnounceNodeIPs(nodeID string) error
 	// Re-broadcast of the current config, for the periodic reconcile below
 	RequestConfigReconcile()
-	// The addresses in plan, node id to addresses, that a machine which was reset
-	// out of the cluster still answers for
+	// The addresses in plan, node id to addresses, that another host still answers
+	// for. Asked only when a machine that was reset is at an unreachable member's
+	// address
 	AddressesHeldByStranger(plan map[string][]string) map[string]bool
 	// The target of a live handoff this node is part of — orchestrating it, or
 	// demoted by it — or "" when there is none (GitHub #286).
@@ -1642,6 +1643,13 @@ func (h *HealthChecker) rebalanceActiveActive(members map[string]*Member) bool {
 
 	moved := false
 	for _, move := range moves {
+		// The check for other holders before this, and each move, take long enough for the
+		// mode to be switched. In active-passive the destination is Passive and drops what
+		// it is sent, and the source has already let it go.
+		if cfg := h.members.Config(); cfg == nil || cfg.Pulse.Mode != "active-active" {
+			h.logger.Info("ACTIVE_CHECK: the cluster is no longer active-active, not rebalancing")
+			break
+		}
 		src, dst := nodes[move.Src], nodes[move.Dst]
 
 		// Re-read under the lock: the plan came from a snapshot, and a

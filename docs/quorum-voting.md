@@ -44,8 +44,10 @@ the JSON list of addresses in `subject`, rather than just their count. A peer
 refuses unknown addresses or addresses still claimed by a member not beyond its
 failure grace period. Before an agreed redistribution is carried out, the coordinator
 has each receiving node ask its segment about the addresses it is to get, if a machine
-that was reset answers at a failed member's address. Those still answered for are left
-out and asked about again on the next pass. Generic configuration-change descriptions are not enough
+that was reset answers at a failed member's address. What a receiving node cannot
+check, the coordinator asks about from its own interfaces. Addresses still answered for
+are left out and asked about again on the next pass; one nobody could check is placed,
+with a warning. The two-node exception above applies here too. Generic configuration-change descriptions are not enough
 to authorize a change, so that proposal type is refused by this new RPC.
 
 Required TLS binds the request's initiator and response's voter to their

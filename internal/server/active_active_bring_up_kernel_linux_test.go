@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,6 +58,16 @@ func TestActiveActiveBringUpKernel(t *testing.T) {
 			}
 			time.Sleep(200 * time.Millisecond)
 
+			// One that cannot be confirmed is taken back, and so is becoming Active for it.
+			s.ipVerificationSnapshot = func() (ipStateLookup, error) { return nil, errors.New("no netlink") }
+			if resp, err := s.BringUpIP(context.Background(), &rpc.UpIpRequest{Iface: iface, Ips: ips[:1]}); err != nil || resp.Success {
+				t.Errorf("an unconfirmed address: %v %v", resp, err)
+			}
+			if got := local.Claim(); got.Status != was || len(got.ActiveIPs) != 0 {
+				t.Errorf("after it failed: claim = %v", got)
+			}
+			s.ipVerificationSnapshot = nil
+
 			for _, ip := range ips {
 				resp, err := s.BringUpIP(context.Background(), &rpc.UpIpRequest{Iface: iface, Ips: []string{ip}})
 				if err != nil || len(resp.VerifiedIps) != 1 {
@@ -68,9 +81,39 @@ func TestActiveActiveBringUpKernel(t *testing.T) {
 					t.Errorf("%s was taken down again (%v)", ip, err)
 				}
 				if !slices.Contains(local.GetActiveIPs(), ip) {
-					t.Errorf("%s is not among the node's assignments", ip)
+					t.Errorf("%s is not in the node's claim", ip)
+				}
+			}
+
+			// The node's own release pass is all there is when an unassign cannot reach it.
+			// It arrives while a pass is running, after that pass worked out what to expect:
+			// on the lab nodes the watcher then put the released address straight back.
+			s.logger.SetOutput(&onLogLine{match: "ENFORCE: Current expectations", do: func() {
+				s.config.Lock()
+				defer s.config.Unlock()
+				s.config.Nodes["a"].IPGroups = map[string][]string{iface: {}}
+			}})
+			s.ipMonitor.TriggerEnforce()
+			time.Sleep(500 * time.Millisecond)
+			for _, ip := range ips {
+				if held, _, err := network.CheckIfIPExists(ip); err != nil || held {
+					t.Errorf("%s is still up after its group was unassigned (%v)", ip, err)
 				}
 			}
 		})
 	}
+}
+
+// onLogLine is a log output that runs do the first time a line contains match.
+type onLogLine struct {
+	match string
+	once  sync.Once
+	do    func()
+}
+
+func (o *onLogLine) Write(line []byte) (int, error) {
+	if bytes.Contains(line, []byte(o.match)) {
+		o.once.Do(o.do)
+	}
+	return len(line), nil
 }

@@ -21,7 +21,7 @@ func TestAFailedNodesAddressesAreAskedAboutBeforeTheyAreSharedOut(t *testing.T) 
 		}
 	}
 	cannotTell := func(string, string) (string, bool, error) { return "", false, errors.New("no arping") }
-	oneAtATime := &earlierBuild{holder: "10.0.0.2 on eth1 by 02:42:ac:11:00:02", unchecked: []string{"10.0.0.3"}}
+	oneAtATime := &earlierBuild{holder: "10.0.0.2 on eth1 by 02:42:ac:11:00:02"}
 
 	for _, tc := range []struct {
 		name        string
@@ -66,13 +66,13 @@ func TestAFailedNodesAddressesAreAskedAboutBeforeTheyAreSharedOut(t *testing.T) 
 	}
 }
 
-// earlierBuild stopped at the first address answered for, and named only that one.
+// earlierBuild stopped at the first address answered for. Any other answered for at the
+// same time it left out of its reply altogether.
 type earlierBuild struct {
 	rpc.UnimplementedServerServer
-	holder    string
-	unchecked []string
+	holder string
 }
 
 func (e *earlierBuild) FindAddressHolder(context.Context, *rpc.FindAddressHolderRequest) (*rpc.FindAddressHolderResponse, error) {
-	return &rpc.FindAddressHolderResponse{Holder: e.holder, UncheckedIps: e.unchecked, Reason: "context canceled"}, nil
+	return &rpc.FindAddressHolderResponse{Holder: e.holder}, nil
 }

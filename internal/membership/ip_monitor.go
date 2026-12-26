@@ -965,19 +965,6 @@ func surplusFloatingIPs(groups map[string][]string, expectations map[string][]st
 	return surplus
 }
 
-// withoutAssigned drops from surplus every address in assigned.
-func withoutAssigned(surplus map[string][]string, assigned []string) map[string][]string {
-	left := make(map[string][]string, len(surplus))
-	for iface, ips := range surplus {
-		for _, ip := range ips {
-			if !slices.Contains(assigned, ip) {
-				left[iface] = append(left[iface], ip)
-			}
-		}
-	}
-	return left
-}
-
 // releaseAttempt is the outcome of trying to release one surplus address.
 type releaseAttempt struct {
 	Iface string

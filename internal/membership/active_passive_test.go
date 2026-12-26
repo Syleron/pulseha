@@ -40,6 +40,9 @@ type stubServer struct {
 	heldByStranger map[string]bool
 	planned        map[string][]string
 
+	// onFailover, when set, is called for each OrchestrateIPFailover.
+	onFailover func(to string, ips []string)
+
 	// makePassiveDelay stalls each demotion, standing in for the slow peer that
 	// made consolidation take tens of seconds on the health-check tick. Set before
 	// the pass starts and not written afterwards.
@@ -70,6 +73,9 @@ type stubServer struct {
 func (s *stubServer) GetQuorumManager() *quorum.QuorumManager { return s.quorum }
 
 func (s *stubServer) OrchestrateIPFailover(oldNodeID, newNodeID string, ips []string) error {
+	if s.onFailover != nil {
+		s.onFailover(newNodeID, ips)
+	}
 	return nil
 }
 

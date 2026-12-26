@@ -3,6 +3,7 @@ package membership
 import (
 	"crypto/subtle"
 	"fmt"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -262,19 +263,33 @@ func (m *MemberList) redistributeIPsLocked(failedIPs []string) error {
 }
 
 // PlanPlacement decides which node each of ips goes to in active-active, node id to
-// addresses, and places nothing. Place carries it out. Between the two the caller
-// can ask the network about the addresses, which must not be done under the lock.
+// addresses, and places nothing. Place carries it out. They are apart so that the
+// caller can ask the network about the addresses without holding the lock.
 func (m *MemberList) PlanPlacement(ips []string) map[string][]string {
 	m.Lock()
 	defer m.Unlock()
 	return m.planLocked(ips, m.getAvailableNodes())
 }
 
-// Place brings plan's addresses up on the nodes it names, except on a node that has
-// become unavailable since. Its addresses stay orphaned for the next pass.
+// Place brings plan's addresses up on the nodes it names. The plan may be seconds old,
+// so what no longer holds of it is left for the next pass: a node that has become
+// unavailable, an address a member has claimed since, such as one that came back, and
+// all of it if the cluster is no longer active-active, where one node carries them all.
 func (m *MemberList) Place(plan map[string][]string) error {
 	m.Lock()
 	defer m.Unlock()
+	if m.config.Pulse.Mode != "active-active" {
+		return fmt.Errorf("the cluster is no longer active-active")
+	}
+	claimed := make(map[string]bool)
+	for _, member := range m.Members {
+		for _, ip := range member.GetActiveIPs() {
+			claimed[ip] = true
+		}
+	}
+	for id, ips := range plan {
+		plan[id] = slices.DeleteFunc(ips, func(ip string) bool { return claimed[ip] })
+	}
 	nodes := m.getAvailableNodes()
 	if len(nodes) == 0 {
 		return fmt.Errorf("no available nodes for IP redistribution")
