@@ -73,7 +73,10 @@ restore it with the node's identity. Credential rotation does not reset it. A no
 that leaves and joins again under a new id uses that id's own file without a
 restart; the old id's file is kept and applies again if that id returns. The new
 id does not vote in any epoch the machine voted in under an earlier id in the same
-cluster, so one machine cannot be counted twice. The
+cluster, so one machine cannot be counted twice. A join is refused if an earlier id's
+file cannot be read, and if the join cannot record the bar the node does not vote until
+it restarts, when it is worked out again from the earlier files. An earlier file that
+becomes unreadable after the join is logged and ignored. The
 last voting epoch supplies a restart floor so reboot does not reuse an older
 slot. This is not durable storage for all configuration or applied cluster state.
 

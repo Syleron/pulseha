@@ -9,11 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
-	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -7502,6 +7502,13 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		return &rpc.InitiateJoinResponse{Success: false, Message: "node is already part of a cluster; leave first"}, nil
 	}
 
+	// Without them this node cannot tell which epochs it already voted in, and
+	// could vote twice in one.
+	if err := s.checkEarlierVotes(); err != nil {
+		return &rpc.InitiateJoinResponse{Success: false, Message: "cannot read this node's earlier votes; " +
+			"restore the file, or remove it if this node has not voted in that cluster recently: " + err.Error()}, nil
+	}
+
 	targetPort := req.TargetPort
 	if targetPort == "" {
 		targetPort = "8080"
@@ -7646,9 +7653,10 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		"configSize", len(jResp.ClusterConfig))
 
 	// Before this node takes the id, and so before it can vote under it. A failure
-	// does not undo a join the cluster has already accepted.
+	// does not undo a join the cluster has already accepted; it stops this node
+	// voting instead.
 	if err := s.barEarlierVotes(jResp.NodeId, configMembers(jResp.ClusterConfig)); err != nil {
-		s.logger.Warn("INITIATE_JOIN: could not record which epochs this node already voted in", "error", err)
+		s.logger.Warn("INITIATE_JOIN: could not record which epochs this node already voted in; it will not vote until it is restarted", "error", err)
 	}
 
 	// If target returned full cluster config, sync it locally

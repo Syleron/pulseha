@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/syleron/pulseha/internal/membership"
@@ -75,8 +76,8 @@ func TestRejoinedNodeCanWinAnElectionWithoutARestart(t *testing.T) {
 	}
 }
 
-// Each identity keeps its own promises: the new one starts clean, and the old
-// one's survive on disk and bind it again if it returns.
+// Each identity keeps its own promises: the new one starts clean in the next
+// epoch, and the old one's survive on disk and bind it again if it returns.
 func TestVotesFollowTheNodeIdentity(t *testing.T) {
 	s := newVotingServer(t, "a")
 	dir := t.TempDir()
@@ -92,7 +93,17 @@ func TestVotesFollowTheNodeIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Back again before it voted as anybody else.
 	rejoinAs(t, s, "z")
+	rejoinAs(t, s, "a")
+	if resp := prepare(t, s, "b", 6); resp.Granted || resp.PromisedBallot != 7 {
+		t.Fatalf("the returning identity broke its promise: %v", resp)
+	}
+
+	rejoinAs(t, s, "z")
+	if resp := prepare(t, s, "z", 8); resp.Granted {
+		t.Fatalf("voted again in the same epoch under the new identity: %v", resp)
+	}
 	if resp := prepare(t, s, "z", 1); !resp.Granted || resp.AcceptedBallot != 0 {
 		t.Fatalf("the new identity did not start with a clean vote: %v", resp)
 	}
@@ -104,10 +115,16 @@ func TestVotesFollowTheNodeIdentity(t *testing.T) {
 		t.Fatalf("the old identity's promises changed: %v", err)
 	}
 
-	rejoinAs(t, s, "a")
-	if resp := prepare(t, s, "b", 6); resp.Granted || resp.PromisedBallot != 7 {
-		t.Fatalf("the returning identity broke its promise: %v", resp)
+}
+
+func TestAReturningIdentityKeepsItsAcceptance(t *testing.T) {
+	s := newVotingServer(t, "a")
+	s.voteStatePath = filepath.Join(t.TempDir(), votesFile(voteIdentity(s.config)))
+	if resp, err := preparedTestVote(s, nodeProposal(s, "a", 7)); err != nil || !resp.Granted {
+		t.Fatal(resp, err)
 	}
+	rejoinAs(t, s, "z")
+	rejoinAs(t, s, "a")
 	if resp := prepare(t, s, "b", 8); !resp.Granted || resp.AcceptedSubject != "a" {
 		t.Fatalf("the returning identity forgot its acceptance: %v", resp)
 	}
@@ -143,10 +160,17 @@ func TestChangingIdentityKeepsTheEpoch(t *testing.T) {
 		t.Fatal(resp)
 	}
 	s.voteEpochFloor.Store(9)
-	for _, id := range []string{"z", "a"} {
-		rejoinAs(t, s, id)
-		if resp := prepare(t, s, id, 2); !resp.Granted || s.GetClusterEpoch() != 9 {
-			t.Fatalf("as %s: epoch = %d, want 9 (%v)", id, s.GetClusterEpoch(), resp)
+	// a comes back to find that this machine voted as z in epoch 10, so it is one on.
+	for _, as := range []struct {
+		id    string
+		epoch int64
+	}{{"z", 9}, {"a", 10}} {
+		rejoinAs(t, s, as.id)
+		if _, err := s.votingEpoch(s.config); err != nil {
+			t.Fatal(err)
+		}
+		if resp := prepare(t, s, as.id, 2); !resp.Granted || s.GetClusterEpoch() != as.epoch {
+			t.Fatalf("as %s: epoch = %d, want %d (%v)", as.id, s.GetClusterEpoch(), as.epoch, resp)
 		}
 	}
 }
@@ -475,13 +499,76 @@ func TestEarlierVotesThatDoNotBindTheNewID(t *testing.T) {
 			t.Fatalf("epoch %d, err %v", epochOf(t, dir, "z"), err)
 		}
 	})
+	// A join refuses to start over such a file. Once it is under way, or done, the
+	// readable ones still count.
 	t.Run("an unreadable file", func(t *testing.T) {
 		s, dir := setup(t, "b", "old")
-		if err := os.WriteFile(filepath.Join(dir, votesFile("bad")), []byte("broken"), 0600); err != nil {
+		if err := s.checkEarlierVotes(); err != nil {
+			t.Fatalf("a join would be refused over good files: %v", err)
+		}
+		for _, name := range []string{"copy", "ab", voteIdentityOf("old") + "-copy"} {
+			if err := os.WriteFile(filepath.Join(dir, votesFile(name)), []byte("broken"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.checkEarlierVotes(); err != nil {
+			t.Fatalf("a join would be refused over an operator's copy: %v", err)
+		}
+		bad := filepath.Join(dir, votesFile(voteIdentityOf("bad")))
+		if err := os.WriteFile(bad, []byte("broken"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.barEarlierVotes("z", []string{"b"}); err != nil || epochOf(t, dir, "z") != 5001 {
-			t.Fatalf("epoch %d, err %v", epochOf(t, dir, "z"), err)
+		if err := s.checkEarlierVotes(); err == nil || !strings.Contains(err.Error(), bad) {
+			t.Fatalf("err = %v, want it to name %s", err, bad)
+		}
+		outside := &Server{logger: s.logger, voteStatePath: s.voteStatePath}
+		resp, err := outside.InitiateJoin(context.Background(), &rpc.InitiateJoinRequest{TargetHost: "192.0.2.1"})
+		if err != nil || resp.Success || !strings.Contains(resp.Message, bad) {
+			t.Fatalf("the join was not refused for it: %v %v", resp, err)
+		}
+		if epoch, err := s.votingEpoch(s.config); err != nil || epoch != 5001 {
+			t.Fatalf("a daemon already in its cluster: epoch %d, err %v", epoch, err)
+		}
+	})
+	t.Run("a node outside a cluster", func(t *testing.T) {
+		s, _ := setup(t, "b", "old")
+		s.config.Pulse.LocalNode, s.config.Nodes = "", nil
+		if epoch, err := s.votingEpoch(s.config); err != nil || epoch != 1 {
+			t.Fatalf("epoch %d, err %v", epoch, err)
+		}
+	})
+	t.Run("both ids voted in the same epoch", func(t *testing.T) {
+		s, dir := setup(t, "b", "old")
+		own := newVotes(voteIdentityOf("a"))
+		own.Epoch, own.Electorate = 5000, votingMembers(s.config)
+		if err := writeVotes(filepath.Join(dir, votesFile(own.Identity)), own); err != nil {
+			t.Fatal(err)
+		}
+		if epoch, err := s.votingEpoch(s.config); err != nil || epoch != 5001 {
+			t.Fatalf("epoch %d, err %v", epoch, err)
+		}
+	})
+	t.Run("the same id returning with its votes still in memory", func(t *testing.T) {
+		s, dir := setup(t, "x", "y")
+		if epoch, err := s.votingEpoch(s.config); err != nil || epoch != 1 {
+			t.Fatalf("epoch %d, err %v", epoch, err)
+		}
+		other := newVotes(voteIdentityOf("z"))
+		other.Epoch, other.Electorate = 40, []string{"b", "z"}
+		if err := writeVotes(filepath.Join(dir, votesFile(other.Identity)), other); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.barEarlierVotes("a", []string{"a", "b"}); err != nil {
+			t.Fatal(err)
+		}
+		if epoch, err := s.votingEpoch(s.config); err != nil || epoch != 41 {
+			t.Fatalf("epoch %d, err %v", epoch, err)
+		}
+	})
+	t.Run("another cluster, on loading", func(t *testing.T) {
+		s, _ := setup(t, "old", "x", "y")
+		if epoch, err := s.votingEpoch(s.config); err != nil || epoch != 1 {
+			t.Fatalf("epoch %d, err %v", epoch, err)
 		}
 	})
 	t.Run("the same id returning keeps newer promises", func(t *testing.T) {
@@ -498,9 +585,11 @@ func TestEarlierVotesThatDoNotBindTheNewID(t *testing.T) {
 		}
 	})
 	t.Run("the same id returning after voting under another", func(t *testing.T) {
-		s, _ := setup(t, "b", "old")
-		if resp := prepare(t, s, "a", 7); !resp.Granted {
-			t.Fatal(resp)
+		s, dir := setup(t, "b", "old")
+		own := newVotes(voteIdentityOf("a"))
+		own.Epoch, own.Electorate = 3, votingMembers(s.config)
+		if err := writeVotes(filepath.Join(dir, votesFile(own.Identity)), own); err != nil {
+			t.Fatal(err)
 		}
 		if err := s.barEarlierVotes("a", []string{"b"}); err != nil {
 			t.Fatal(err)
@@ -513,4 +602,43 @@ func TestEarlierVotesThatDoNotBindTheNewID(t *testing.T) {
 			t.Fatalf("cannot vote in the next epoch: %v", resp)
 		}
 	})
+}
+
+// A join that cannot record which epochs are used up leaves the node unable to vote,
+// and a restart works them out again.
+func TestANodeThatCannotRecordItsEarlierVotesDoesNotVote(t *testing.T) {
+	s := newVotingServer(t, "a")
+	dir := t.TempDir()
+	s.voteStatePath = filepath.Join(dir, votesFile(voteIdentity(s.config)))
+	if resp := prepare(t, s, "a", 1); !resp.Granted {
+		t.Fatal(resp)
+	}
+	epoch := s.GetClusterEpoch() + 1
+
+	// A directory in its place, because the tests may run as root.
+	own := filepath.Join(dir, votesFile(voteIdentityOf("z")))
+	if err := os.Mkdir(own, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.barEarlierVotes("z", []string{"b", "c", "z"}); err == nil {
+		t.Fatal("no error")
+	}
+	if err := os.Remove(own); err != nil {
+		t.Fatal(err)
+	}
+	rejoinAs(t, s, "z")
+	for range 2 {
+		if resp := prepare(t, s, "b", 9); resp.Granted {
+			t.Fatalf("voted without the record: %v", resp)
+		}
+	}
+
+	config := s.config
+	s = newVotingServer(t, "a")
+	s.voteStatePath = own
+	rejoinAs(t, s, "z")
+	s.config.Nodes = config.Nodes
+	if got, err := s.votingEpoch(s.config); err != nil || got != epoch+1 {
+		t.Fatalf("after a restart it votes in epoch %d, want %d (%v)", got, epoch+1, err)
+	}
 }

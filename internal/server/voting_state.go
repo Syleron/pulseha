@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,9 +31,11 @@ type acceptedVote struct {
 	Subject  string
 }
 type persistentVotes struct {
-	Version    int
-	Identity   string
-	Epoch      int64
+	Version  int
+	Identity string
+	Epoch    int64
+	// Electorate is fixed by the first promise in Epoch. Nil means there has been
+	// none, as when Epoch was set only to stay clear of an earlier id's votes.
 	Electorate []string
 	Counter    uint64
 	Slots      map[string]acceptedVote
@@ -47,6 +50,14 @@ func voteIdentityOf(nodeID string) string {
 
 func votesFile(identity string) string { return "votes-" + identity + ".json" }
 
+// votesFileIdentity is the reverse of votesFile. ok is false for a name votesFile
+// does not produce, such as an operator's copy.
+func votesFileIdentity(name string) (identity string, ok bool) {
+	identity = strings.TrimSuffix(strings.TrimPrefix(name, "votes-"), ".json")
+	sum, err := hex.DecodeString(identity)
+	return identity, err == nil && len(sum) == sha256.Size
+}
+
 // loadVotesLocked is lazy so construction of a non-clustered daemon has no
 // side effects. Test servers set voteStatePath to a file in t.TempDir().
 //
@@ -55,6 +66,12 @@ func votesFile(identity string) string { return "votes-" + identity + ".json" }
 // its own file and the old one's stays on disk, to bind that id if it returns.
 // Nothing is lost by dropping the copy in memory: every promise is on disk before
 // it is acknowledged, and a failed write is reread just as a restart would.
+//
+// The earlier ids' files still say which epochs this machine has voted in. A join
+// records that in the new id's file (barEarlierVotes); it is worked out again here
+// in case the join could not. A join refuses to start with an earlier file it
+// cannot read, so one found here broke later and is only logged: it must not stop
+// the daemon.
 func (s *Server) loadVotesLocked(cfg *config.Config) error {
 	identity := voteIdentity(cfg)
 	if s.voteStateID != identity {
@@ -74,12 +91,19 @@ func (s *Server) loadVotesLocked(cfg *config.Config) error {
 	}
 	state, err := readVotes(s.voteStatePath, identity)
 	if os.IsNotExist(err) {
-		s.voteState = newVotes(identity)
-		return nil
+		state, err = newVotes(identity), nil
 	}
 	if err != nil {
 		s.voteStateErr = err
 		return err
+	}
+	// A node outside a cluster has no votes to keep apart.
+	if id := cfg.Pulse.LocalNode; cfg.Nodes[id] != nil {
+		last, err := lastEarlierVote(filepath.Dir(s.voteStatePath), id, votingMembers(cfg))
+		if err != nil {
+			s.logger.Warn("Cannot read the votes of an earlier node id; ignoring them", "error", err)
+		}
+		state.startPast(last)
 	}
 	s.voteState = state
 	// Never lowered: an identity that last voted long ago must not take this
@@ -116,6 +140,64 @@ func readVotes(path, identity string) (*persistentVotes, error) {
 	return &state, nil
 }
 
+// startPast stops state being used to vote in any epoch up to last, and reports
+// whether that changed it.
+func (state *persistentVotes) startPast(last int64) bool {
+	if last == 0 || last < state.Epoch {
+		return false
+	}
+	state.Epoch, state.Electorate, state.Slots = last+1, nil, map[string]acceptedVote{}
+	return true
+}
+
+// lastEarlierVote is the last epoch this machine voted in under an id other than
+// nodeID, going by the vote files in dir, or 0.
+//
+// members are the ids of nodeID's cluster. A file whose electorate shares none of
+// them belongs to another cluster, whose epochs mean nothing here. With no members
+// known, every file counts. err names the files that could not be read; last still
+// covers the rest.
+func lastEarlierVote(dir, nodeID string, members []string) (last int64, err error) {
+	paths, err := filepath.Glob(filepath.Join(dir, votesFile("*")))
+	if err != nil {
+		return 0, err
+	}
+	var unreadable []error
+	for _, path := range paths {
+		identity, ok := votesFileIdentity(filepath.Base(path))
+		if !ok || identity == voteIdentityOf(nodeID) {
+			continue
+		}
+		state, err := readVotes(path, identity)
+		if err != nil {
+			unreadable = append(unreadable, fmt.Errorf("%s: %w", path, err))
+			continue
+		}
+		if len(members) == 0 || slices.ContainsFunc(state.Electorate, func(id string) bool {
+			return id != nodeID && slices.Contains(members, id)
+		}) {
+			last = max(last, state.Epoch)
+		}
+	}
+	return last, errors.Join(unreadable...)
+}
+
+func (s *Server) votesDirLocked() string {
+	if s.voteStatePath != "" {
+		return filepath.Dir(s.voteStatePath)
+	}
+	return config.CONFIG_DIR
+}
+
+// checkEarlierVotes reports whether the votes this machine cast under earlier ids
+// can be read. A join asks before it contacts the cluster, while refusing is free.
+func (s *Server) checkEarlierVotes() error {
+	s.voteMu.Lock()
+	defer s.voteMu.Unlock()
+	_, err := lastEarlierVote(s.votesDirLocked(), "", nil)
+	return err
+}
+
 // barEarlierVotes stops this machine voting as nodeID in an epoch it already
 // voted in under another id. It is called when a join is accepted, before the
 // daemon takes nodeID.
@@ -125,62 +207,36 @@ func readVotes(path, identity string) (*persistentVotes, error) {
 // majorities could form. The new id's file is written to start one epoch past the
 // last one used, which holds across a restart.
 //
-// members are the ids of the cluster being joined. A file whose electorate shares
-// none of them belongs to another cluster, whose epochs mean nothing here. With no
-// members known, every file counts.
+// If that cannot be done, nodeID does not vote until the daemon restarts, when
+// loadVotesLocked works the same epoch out again.
 //
-// Only the file is written. Raising the epoch in memory here would make the join's
-// own config sync look old, and its leader would not be adopted.
+// The epoch in memory is not raised here. That would make the join's own config
+// sync look old, and its Elected Node would not be adopted.
 func (s *Server) barEarlierVotes(nodeID string, members []string) error {
 	s.voteMu.Lock()
 	defer s.voteMu.Unlock()
-	dir := config.CONFIG_DIR
-	if s.voteStatePath != "" {
-		dir = filepath.Dir(s.voteStatePath)
-	}
-	identity := voteIdentityOf(nodeID)
-	own := filepath.Join(dir, votesFile(identity))
-	paths, err := filepath.Glob(filepath.Join(dir, votesFile("*")))
-	if err != nil {
-		return err
-	}
-	var last int64
-	for _, path := range paths {
-		if path == own {
-			continue
-		}
-		earlier := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "votes-"), ".json")
-		state, err := readVotes(path, earlier)
+	dir, identity := s.votesDirLocked(), voteIdentityOf(nodeID)
+	path := filepath.Join(dir, votesFile(identity))
+	err := func() error {
+		last, err := lastEarlierVote(dir, nodeID, members)
 		if err != nil {
-			s.logger.Warn("Cannot read the votes of an earlier node id; ignoring them", "file", path, "error", err)
-			continue
+			return err
 		}
-		sameCluster := len(members) == 0 || slices.ContainsFunc(state.Electorate, func(id string) bool {
-			return id != nodeID && slices.Contains(members, id)
-		})
-		if sameCluster {
-			last = max(last, state.Epoch)
+		state, err := readVotes(path, identity)
+		if os.IsNotExist(err) {
+			state, err = newVotes(identity), nil
 		}
+		if err != nil || !state.startPast(last) {
+			return err
+		}
+		return writeVotes(path, state)
+	}()
+	if err != nil || s.voteStateID == identity {
+		// Without an error this only makes the next use read what was written.
+		s.voteStateID, s.voteStatePath = identity, path
+		s.voteState, s.voteStateErr = nil, err
 	}
-	state, err := readVotes(own, identity)
-	if os.IsNotExist(err) {
-		state, err = newVotes(identity), nil
-	}
-	if err != nil {
-		return err
-	}
-	if last < state.Epoch || last == 0 {
-		return nil
-	}
-	// No electorate: nothing has been promised in this epoch yet.
-	state.Epoch, state.Electorate, state.Slots = last+1, nil, map[string]acceptedVote{}
-	if err := writeVotes(own, state); err != nil {
-		return err
-	}
-	if s.voteStateID == identity {
-		s.voteState, s.voteStateErr = nil, nil // reread what was just written
-	}
-	return nil
+	return err
 }
 
 // persistVotesLocked saves the state in memory. Any ambiguous failure disables
