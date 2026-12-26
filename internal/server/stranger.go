@@ -34,6 +34,7 @@ import (
 
 	"github.com/syleron/pulseha/internal/client"
 	"github.com/syleron/pulseha/internal/clustertls"
+	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/network"
 	"github.com/syleron/pulseha/packages/pulselock"
@@ -179,7 +180,8 @@ func (s *Server) carriedAddresses(cfg *config.Config, nodeID string) (carried []
 // addressHeldAgainst reports a host that still answers for a floating IP targetID is
 // about to take, or nil.
 //
-// Only for a promotion past a stranger. An ordinary failover must not ask: its
+// Only for a promotion past a stranger (addressHeldPastActive is the same with an
+// Active to take over from). An ordinary failover must not ask: its
 // previous holder is expected to answer until the announcement lands (see
 // network.AddressHeldElsewhere). A stranger is different, because the machine is
 // up and nobody can order it to let go.
@@ -198,13 +200,86 @@ func (s *Server) carriedAddresses(cfg *config.Config, nodeID string) (carried []
 // carries none of the group.
 func (s *Server) addressHeldAgainst(ctx context.Context, cfg *config.Config, targetID string) error {
 	targets, configured := s.carriedAddresses(cfg, targetID)
+	if len(targets) == 0 {
+		if configured > 0 {
+			s.logger.Warn("Could not check every floating IP for another holder before promoting; the node being promoted carries none",
+				"target", targetID, "configured", configured)
+		}
+		return nil
+	}
+	return s.anyHeldAgainst(ctx, cfg, targetID, targets)
+}
 
+// addressHeldPastActive is addressHeldAgainst for a handover from activeID, a live
+// Active that does not carry every address targetID is about to take.
+//
+// The Active being up says nothing about the addresses it does not carry. A node
+// that carries none of the group can be the Active while a stranger still holds
+// them, and taking over from it is then a promotion past that stranger. Those the
+// Active does carry are not asked about: it answers for them, and lets go next.
+func (s *Server) addressHeldPastActive(ctx context.Context, cfg *config.Config, activeID, targetID string) error {
+	held, _ := s.carriedAddresses(cfg, activeID)
+	targets, _ := s.carriedAddresses(cfg, targetID)
+	targets = slices.DeleteFunc(targets, func(t addressOn) bool {
+		return slices.ContainsFunc(held, func(h addressOn) bool { return h.ip == t.ip })
+	})
+	if len(targets) == 0 {
+		return nil
+	}
+	why := s.findStranger(ctx, cfg, activeID, targetID)
+	if why == nil {
+		return nil
+	}
+	if err := s.anyHeldAgainst(ctx, cfg, targetID, targets); err != nil {
+		return fmt.Errorf("%w, and %w", why, err)
+	}
+	return nil
+}
+
+// findStranger asks the machines at the addresses of the unreachable members who
+// they are, all at once, and reports one that is a stranger. except are not asked.
+func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ...string) error {
+	found := make(chan error)
+	asked := 0
+	for id, m := range s.memberList.MembersSnapshot() {
+		node := cfg.Nodes[id]
+		if node == nil || slices.Contains(except, id) || m.GetStatus() != membership.StatusUnknown {
+			continue
+		}
+		asked++
+		go func() {
+			found <- func() error {
+				c, err := client.New()
+				if err != nil {
+					return nil
+				}
+				defer c.Close()
+				unnamed, err := s.dialPeerNotingStranger(c, node.IP, node.Port)
+				if err != nil {
+					return nil
+				}
+				reply, err := s.askPeerHealth(ctx, c, cfg)
+				return s.strangerAt(cfg, id, reply, err, unnamed)
+			}()
+		}()
+	}
+	var why error
+	for range asked {
+		if err := <-found; err != nil {
+			why = err
+		}
+	}
+	return why
+}
+
+// anyHeldAgainst is addressHeldAgainst for targets, which targetID carries.
+func (s *Server) anyHeldAgainst(ctx context.Context, cfg *config.Config, targetID string, targets []addressOn) error {
 	var holder string
 	var unchecked []string
 	var reason error
 	if targetID == cfg.Pulse.LocalNode {
 		holder, unchecked, reason = s.probeAddresses(ctx, targets)
-	} else if len(targets) > 0 {
+	} else {
 		holder, unchecked, reason = s.askForAddressHolder(ctx, cfg, targetID, targets)
 		if holder != "" {
 			holder += ", as seen from " + targetID
@@ -217,10 +292,9 @@ func (s *Server) addressHeldAgainst(ctx context.Context, cfg *config.Config, tar
 	if holder != "" {
 		return fmt.Errorf("%w: %s", errFloatingIPAnswered, holder)
 	}
-	if len(unchecked) > 0 || configured > 0 && len(targets) == 0 {
+	if len(unchecked) > 0 {
 		s.logger.Warn("Could not check every floating IP for another holder before promoting; one may end up on two hosts",
-			"target", targetID, "configured", configured, "carried", len(targets),
-			"unchecked", len(unchecked), "error", reason)
+			"target", targetID, "carried", len(targets), "unchecked", len(unchecked), "error", reason)
 	}
 	return nil
 }

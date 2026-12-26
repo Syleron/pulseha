@@ -1878,10 +1878,32 @@ func (h *HealthChecker) findElectionCoordinator() string {
 	return coordinatorID
 }
 
+// nodesCarryingAddresses returns the nodes assigned at least one group that has an
+// address in it.
+func nodesCarryingAddresses(cfg *config.Config) map[string]bool {
+	cfg.Lock()
+	defer cfg.Unlock()
+
+	carriers := make(map[string]bool)
+	for id := range cfg.Nodes {
+		for group := range nodeHostableGroups(cfg, id) {
+			if len(cfg.Groups[group]) > 0 {
+				carriers[id] = true
+			}
+		}
+	}
+	return carriers
+}
+
 // selectBestCandidate finds the best node to promote to active
 func (h *HealthChecker) selectBestCandidate() *Member {
 	var bestCandidate *Member
 	var bestScore float64 = -1
+
+	carriers := map[string]bool{}
+	if cfg := h.members.Config(); cfg != nil && cfg.Pulse.Mode == "active-passive" {
+		carriers = nodesCarryingAddresses(cfg)
+	}
 
 	for _, member := range h.members.MembersSnapshot() {
 		member.mu.Lock()
@@ -1907,6 +1929,14 @@ func (h *HealthChecker) selectBestCandidate() *Member {
 			score += 25
 		} else {
 			continue
+		}
+
+		// A node that carries floating IPs outranks any that carries none, which would be
+		// Active and serve nothing. It is only a preference: with no such node to elect, as
+		// before any group is assigned, one is still elected. An unreachable node gets no
+		// credit, or it would be chosen over those that can be promoted.
+		if status == StatusPassive && carriers[member.ID] {
+			score += 100
 		}
 
 		// Small local preference
