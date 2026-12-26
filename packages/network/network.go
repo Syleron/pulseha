@@ -34,21 +34,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type ICMPv6MessageHeader struct {
-	Type     byte
-	Code     byte
-	Checksum uint16
-}
-
-type ICMPv6NeighborSolicitation struct {
-	Header            ICMPv6MessageHeader
-	Reserved          uint32
-	TargetAddress     [16]byte
-	OptionType        byte
-	OptionLength      byte
-	SourceLinkAddress [6]byte
-}
-
 // IPInventory captures a snapshot of IP assignments across interfaces so that callers can
 // make multiple existence checks without repeatedly walking netlink state.
 type IPInventory struct {

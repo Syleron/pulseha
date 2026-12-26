@@ -83,7 +83,7 @@ func newGroupAddIPCmd() *cobra.Command {
 	cmd.Flags().StringVar(&ip, "ip", "", "IP address to add to the group (with optional subnet mask)")
 	cmd.Flags().BoolVar(&verifyUnused, "verify-unused", false,
 		"Refuse the address if another host on the segment already answers for it "+
-			"(IPv4; not for networks that answer ARP for every address)")
+			"(not for networks that answer ARP or neighbour discovery for every address)")
 	cmd.MarkFlagRequired("group")
 	cmd.MarkFlagRequired("ip")
 

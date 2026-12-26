@@ -251,6 +251,18 @@ func TestEveryAddressOfALargeGroupIsAskedAboutConcurrently(t *testing.T) {
 	}
 }
 
+func TestAHeldIPv6AddressStopsThePromotion(t *testing.T) {
+	s := newVotingServer(t, "a")
+	s.config.Nodes["a"].IPGroups = map[string][]string{"eth0": {"group"}}
+	s.config.Groups["group"] = []string{"10.0.0.1/24", "2001:db8::1/64"}
+	s.probeAddedIP = func(_, ip string) (string, bool, error) {
+		return "02:42:ac:11:00:02", ip == "2001:db8::1", nil
+	}
+	if err := s.clusterAddressHeldElsewhere(context.Background()); !errors.Is(err, errFloatingIPAnswered) {
+		t.Fatalf("held = %v, want the IPv6 address reported", err)
+	}
+}
+
 // Found on a lab pair, not by the tests above: between two permissive clusters
 // the old one's config broadcast overwrote the reset node's config, token
 // included. The two then agreed on the token, the reset node stopped looking
@@ -462,7 +474,10 @@ func TestAddressesThatCannotBeCheckedAreLogged(t *testing.T) {
 		warned   bool
 	}{
 		{"all checked", []string{"10.0.0.1/24"}, map[string][]string{"eth0": {"group"}}, free, false},
-		{"IPv6", []string{"10.0.0.1/24", "2001:db8::1/64"}, map[string][]string{"eth0": {"group"}}, free, true},
+		{"IPv6 checked too", []string{"10.0.0.1/24", "2001:db8::1/64"}, map[string][]string{"eth0": {"group"}}, free, false},
+		{"probe failed", []string{"2001:db8::1/64"}, map[string][]string{"eth0": {"group"}}, func(string, string) (string, bool, error) {
+			return "", false, errors.New("the interface is down")
+		}, true},
 		{"group not carried here", []string{"10.0.0.1/24"}, nil, free, true},
 		{"no such interface", []string{"10.0.0.1/24"}, map[string][]string{"eth-none": {"group"}}, nil, true},
 		{"nothing configured", nil, nil, free, false},

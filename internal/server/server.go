@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -614,7 +615,7 @@ func (s *Server) Start() error {
 	// (docs/TEST-PLAN.md defect #83). startHealthChecker now owns both, and every path that
 	// creates or joins a cluster already calls it.
 	if s.config.ClusterCheck() {
-		s.startHealthChecker()
+		s.startHealthChecker(s.config)
 	} else {
 		s.logger.Debug("No cluster configured; waiting for explicit resync after join")
 	}
@@ -747,7 +748,10 @@ func listenTCPReuseAddr(ctx context.Context, address string) (net.Listener, erro
 }
 
 // startHealthChecker starts the health checker with the configured interval
-func (s *Server) startHealthChecker() {
+//
+// The config is passed in because one caller, Start, holds the server lock and the
+// others do not, and a Reconfigure in the background can replace s.config.
+func (s *Server) startHealthChecker(cfg *config.Config) {
 	s.logger.Debug("Starting health checker...")
 	if s.healthCheck == nil {
 		s.logger.Error("Health checker is nil, cannot start")
@@ -762,8 +766,8 @@ func (s *Server) startHealthChecker() {
 
 	// Get interval from config or use default
 	interval := 5 * time.Second
-	if s.config.Pulse.HealthCheckInterval > 0 {
-		interval = time.Duration(s.config.Pulse.HealthCheckInterval) * time.Millisecond
+	if cfg.Pulse.HealthCheckInterval > 0 {
+		interval = time.Duration(cfg.Pulse.HealthCheckInterval) * time.Millisecond
 		s.logger.Infof("Using configured health check interval: %v", interval)
 	} else {
 		s.logger.Infof("Using default health check interval: %v", interval)
@@ -1302,7 +1306,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 
 	// Post-join: ensure health checker is running and member list is initialized promptly (async)
 	go func() {
-		s.startHealthChecker()
+		s.startHealthChecker(s.currentConfig())
 		if err := s.loadInitialMembers(s.currentConfig()); err != nil {
 			s.logger.Warn("Join receiver failed to load members immediately", "error", err)
 		}
@@ -2990,7 +2994,7 @@ func (s *Server) Reconfigure() error {
 	}
 
 	// Ensure health checker is running after reconfigure
-	s.startHealthChecker()
+	s.startHealthChecker(newConfig)
 
 	s.logger.Info("Server reconfiguration completed successfully")
 	return nil
@@ -5443,7 +5447,7 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	}
 
 	// After successfully creating the cluster, start the health checker
-	s.startHealthChecker()
+	s.startHealthChecker(s.currentConfig())
 
 	// Best-effort: wait briefly for the cluster listener to be ready to accept connections
 	// This improves UX by ensuring the service is reachable immediately after successful creation
@@ -7024,7 +7028,7 @@ func (s *Server) ResyncNetwork(ctx context.Context, req *rpc.ResyncNetworkReques
 			return &rpc.ResyncNetworkResponse{Success: false, Message: fmt.Sprintf("failed to reconfigure server: %v", err)}, nil
 		}
 
-		s.startHealthChecker()
+		s.startHealthChecker(s.currentConfig())
 
 		// Wait briefly for the cluster listener to become ready after resync
 		if localNode, err := s.config.GetLocalNode(); err == nil {
@@ -7501,6 +7505,13 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		return &rpc.InitiateJoinResponse{Success: false, Message: "node is already part of a cluster; leave first"}, nil
 	}
 
+	// Without them this node cannot tell which epochs it already voted in, and
+	// could vote twice in one.
+	if err := s.checkEarlierVotes(); err != nil {
+		return &rpc.InitiateJoinResponse{Success: false, Message: "cannot read this node's earlier votes; " +
+			"restore the file, or remove it if this node has not voted in that cluster recently: " + err.Error()}, nil
+	}
+
 	targetPort := req.TargetPort
 	if targetPort == "" {
 		targetPort = "8080"
@@ -7644,6 +7655,13 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		"configReceived", jResp.ClusterConfig != nil,
 		"configSize", len(jResp.ClusterConfig))
 
+	// Before this node takes the id, and so before it can vote under it. A failure
+	// does not undo a join the cluster has already accepted; it stops this node
+	// voting instead.
+	if err := s.barEarlierVotes(jResp.NodeId, configMembers(jResp.ClusterConfig)); err != nil {
+		s.logger.Warn("INITIATE_JOIN: could not record which epochs this node already voted in; it will not vote until it restarts or joins again", "error", err)
+	}
+
 	// If target returned full cluster config, sync it locally
 	if jResp.ClusterConfig != nil {
 		s.logger.Info("INITIATE_JOIN: Received cluster config from target, syncing locally")
@@ -7705,7 +7723,7 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	}
 
 	// Ensure health checker is running post-join and reconcile VIPs according to local role
-	s.startHealthChecker()
+	s.startHealthChecker(s.currentConfig())
 	// REMOVED: Redundant refresh call - health checker already handles VIP reconciliation after join
 	// The startHealthChecker above will trigger health check logic that handles VIP assignments
 	// go s.refreshLocalMonitorExpectedIPs()
@@ -7715,9 +7733,27 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	for id, m := range s.memberList.MembersSnapshot() {
 		states[id] = m.GetStatus()
 	}
+	// Votes are loaded first, so that the epoch published is past any this machine
+	// voted in under an earlier id. Otherwise it would refuse its peers' epoch.
+	if cfg, err := s.voteConfig(); err == nil {
+		if _, err := s.votingEpoch(cfg); err != nil {
+			s.logger.Warn("INITIATE_JOIN: voting state unavailable; this node cannot vote", "error", err)
+		}
+	}
 	_ = s.broadcastNextEpoch(states)
 
 	return &rpc.InitiateJoinResponse{Success: true, Message: "join initiated"}, nil
+}
+
+// configMembers returns the node ids a config payload names.
+func configMembers(payload []byte) []string {
+	var cfg struct {
+		Nodes map[string]json.RawMessage `json:"nodes"`
+	}
+	if json.Unmarshal(payload, &cfg) != nil {
+		return nil
+	}
+	return slices.Collect(maps.Keys(cfg.Nodes))
 }
 
 // preflightBind verifies that we can bind a TCP listener on the given ip:port
