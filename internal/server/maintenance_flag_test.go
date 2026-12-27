@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/packages/config"
@@ -25,6 +27,17 @@ func maintenanceCluster(t *testing.T, parked bool) map[string]*Server {
 		s.broadcastTrigger = make(chan struct{}, 1)
 		cluster[id] = s
 	}
+	// Each server's own cleanup waits only for itself and then puts config.CONFIG_LOCATION
+	// back, which another one may still be saving to. Runs once the listeners below are
+	// stopped, so nothing new starts.
+	t.Cleanup(func() {
+		for _, s := range cluster {
+			s.awaitConfigRepairs()
+		}
+		for _, s := range cluster {
+			s.awaitAsyncReconfigures()
+		}
+	})
 	for _, id := range ids {
 		ip, port := serveServer(t, cluster[id])
 		for _, s := range cluster {
@@ -47,6 +60,19 @@ func maintenanceCluster(t *testing.T, parked bool) map[string]*Server {
 		setStamp(s, 5, "node-a")
 	}
 	return cluster
+}
+
+// maintenanceAlone is node-b with peers that refuse connections. Servers here share one
+// config path, so a test that reads or moves the file has to be the only one writing it.
+func maintenanceAlone(t *testing.T) *Server {
+	t.Helper()
+	s, _ := newConfigSyncTestServer(t, "node-b", "node-a", "node-c")
+	for id, port := range map[string]string{"node-a": "1", "node-c": "2"} {
+		pointAt(s, id, "127.0.0.1", port)
+	}
+	s.memberList.GetMemberByID("node-b").SetStatus(membership.StatusPassive)
+	setStamp(s, 5, "node-a")
+	return s
 }
 
 // broadcastIfAsked does what the broadcaster goroutine would: one pass if a mutation
@@ -220,8 +246,7 @@ func TestAJoiningNodeStaysParked(t *testing.T) {
 // The saved file has to hold the flag and the version made for it, or the node starts
 // again with a clock it cannot trust.
 func TestMaintenanceIsSavedWithItsVersion(t *testing.T) {
-	cluster := maintenanceCluster(t, false)
-	s := cluster["node-b"]
+	s := maintenanceAlone(t)
 	if resp, err := s.SetMaintenance(context.Background(), &rpc.SetMaintenanceRequest{Enable: true}); err != nil || !resp.Success {
 		t.Fatalf("SetMaintenance = %+v, %v", resp, err)
 	}
@@ -243,6 +268,97 @@ func TestMaintenanceIsSavedWithItsVersion(t *testing.T) {
 	}
 	if saved.Stamp.Version != 6 || saved.Stamp.Content != hash {
 		t.Errorf("saved stamp = %+v, want version 6 for the content saved with it (%s)", saved.Stamp, hash)
+	}
+}
+
+// The flag is in force and published either way, but the operator has to know that a
+// restart would bring the old one back.
+func TestMaintenanceSaysWhenItCouldNotBeSaved(t *testing.T) {
+	s := maintenanceAlone(t)
+	config.CONFIG_LOCATION = filepath.Join(t.TempDir(), "missing", "config.json")
+	for _, enable := range []bool{true, false} {
+		resp, err := s.SetMaintenance(context.Background(), &rpc.SetMaintenanceRequest{Enable: enable})
+		if err != nil || !resp.Success || !strings.Contains(resp.Message, "not saved") {
+			t.Errorf("SetMaintenance(%v) = %+v, %v; want success that says it was not saved", enable, resp, err)
+		}
+		if maintenanceFlag(t, s, "node-b") != enable {
+			t.Errorf("the flag is not %v", enable)
+		}
+	}
+}
+
+// `cluster join` ends by telling the operator to assign the new node its groups and then
+// take it out of maintenance, and both are asked of one node, one straight after the
+// other. The node taken out publishes on top of the config it holds, so a change that had
+// not reached it yet was published away: the versions tie, and the higher id wins.
+func TestMaintenanceKeepsAChangeMadeAroundIt(t *testing.T) {
+	for _, mode := range []string{"active-active", "active-passive"} {
+		for _, first := range []string{"change", "maintenance"} {
+			t.Run(mode+", "+first+" first", func(t *testing.T) {
+				cluster := maintenanceCluster(t, true)
+				for _, s := range cluster {
+					s.config.Pulse.Mode = mode
+				}
+				a := cluster["node-a"]
+				change := func() {
+					if resp, err := a.SetCapacity(context.Background(), &rpc.SetCapacityRequest{NodeId: "node-b", Capacity: 7}); err != nil || !resp.Success {
+						t.Fatalf("SetCapacity = %+v, %v", resp, err)
+					}
+				}
+				if first == "change" {
+					change()
+				}
+				if resp, err := a.SetMaintenance(context.Background(), &rpc.SetMaintenanceRequest{NodeId: "node-b"}); err != nil || !resp.Success {
+					t.Fatalf("SetMaintenance = %+v, %v", resp, err)
+				}
+				if first != "change" {
+					change()
+				}
+				// Only now do the broadcasters get their turn.
+				broadcastIfAsked(a)
+				broadcastIfAsked(cluster["node-b"])
+
+				for id, s := range cluster {
+					s.awaitConfigRepairs()
+					node := copyConfig(t, s).Nodes["node-b"]
+					if node.Capacity != 7 {
+						t.Errorf("%s lost the change made on node-a", id)
+					}
+					if node.Maintenance {
+						t.Errorf("%s still holds node-b in Maintenance", id)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A sync reloads the config from disk in the background, and a command can edit the one
+// in memory meanwhile. The reload saw only that the config was still the same object, and
+// put the old values back under the version made for the new ones.
+func TestAReloadKeepsAChangeMadeWhileItRan(t *testing.T) {
+	s := maintenanceAlone(t)
+
+	s.RLock()
+	done := make(chan error, 1)
+	go func() { done <- s.Reconfigure() }()
+	// It has read the config once it is waiting to install it, which shuts new readers out.
+	for deadline := time.Now().Add(10 * time.Second); s.TryRLock(); time.Sleep(time.Millisecond) {
+		s.RUnlock()
+		if time.Now().After(deadline) {
+			s.RUnlock()
+			t.Fatal("the reload never got as far as installing the config")
+		}
+	}
+	s.config.Lock()
+	s.config.Nodes["node-b"].Maintenance = true
+	s.config.Unlock()
+	s.nextConfigStamp("node-b")
+	s.RUnlock()
+	<-done // It cannot bind this address, which is after the part under test.
+
+	if !maintenanceFlag(t, s, "node-b") {
+		t.Error("the reload undid a change made while it ran")
 	}
 }
 

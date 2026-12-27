@@ -3082,7 +3082,7 @@ func (s *Server) Reconfigure() error {
 	// snapshot. Same shape as ConfigSync's `s.config = newConfig`.
 	s.logger.Debug("Reloading configuration...")
 	s.RLock()
-	reloadedFrom := s.config
+	reloadedFrom, stampBefore := s.config, s.loadConfigStamp()
 	s.RUnlock()
 	newConfig, err := reloadedFrom.Reload()
 	if err != nil {
@@ -3097,11 +3097,13 @@ func (s *Server) Reconfigure() error {
 	// until the next reconfigure happened to correct it. Measured 2026-08-07 on
 	// two back-to-back syncs: disk 120 addresses, memory 100.
 	//
-	// Pointer identity rather than a counter, so this catches every writer that
-	// swaps s.config, not just the ones remembering to bump something. Superseded
-	// means the installed config is already at least as new as what we read, so
-	// there is nothing to do but let the rest of the function work on it.
-	superseded := s.config != reloadedFrom
+	// Pointer identity catches every writer that swaps s.config, whether or not it
+	// remembers to bump something. The version catches the rest: a command edits the
+	// config in place, and one landing during the read was undone in memory while the
+	// node went on claiming the version made for it. Superseded means the installed
+	// config is already at least as new as what we read, so there is nothing to do but
+	// let the rest of the function work on it.
+	superseded := s.config != reloadedFrom || s.loadConfigStamp() != stampBefore
 	if superseded {
 		newConfig = s.config
 	} else {
@@ -6894,7 +6896,8 @@ func (s *Server) ReadConfig(ctx context.Context, req *rpc.ReadConfigRequest) (*r
 // When called via the Server service (inter-node forward), req.NodeId is always the local
 // node so it is handled as a local operation.
 func (s *Server) SetMaintenance(ctx context.Context, req *rpc.SetMaintenanceRequest) (*rpc.SetMaintenanceResponse, error) {
-	localID, err := s.config.GetLocalNodeUUID()
+	cfg := s.currentConfig()
+	localID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: "failed to resolve local node: " + err.Error()}, nil
 	}
@@ -6907,9 +6910,9 @@ func (s *Server) SetMaintenance(ctx context.Context, req *rpc.SetMaintenanceRequ
 
 	// Maintenance and Witness are different things, and a Witness has nothing
 	// to drain: it serves nothing and is never eligible to (ADR-0008).
-	s.config.Lock()
-	targetIsWitness := s.config.Nodes[targetID].IsWitness()
-	s.config.Unlock()
+	cfg.Lock()
+	targetIsWitness := cfg.Nodes[targetID].IsWitness()
+	cfg.Unlock()
 	if targetIsWitness {
 		return &rpc.SetMaintenanceResponse{
 			Success: false,
@@ -6945,7 +6948,7 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 		}
 	}
 
-	node := s.config.Nodes[targetID]
+	node := s.currentConfig().Nodes[targetID]
 	if node == nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: fmt.Sprintf("node %s not found in config", targetID)}, nil
 	}
@@ -6960,7 +6963,17 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 		return &rpc.SetMaintenanceResponse{Success: false, Message: "failed to connect to target node: " + err.Error()}, nil
 	}
 
-	fwdCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// The target publishes its flag as a version on top of the config it holds. A change
+	// made here a moment ago may not have reached it yet -- the broadcaster waits a little
+	// so as to send a burst once -- and the target would then publish a config without it,
+	// at the same version, which can win. So it is handed this node's config first.
+	if err := s.sendConfigTo(remoteClient); err != nil {
+		return &rpc.SetMaintenanceResponse{Success: false, Message: "failed to bring the target node's config up to date: " + err.Error()}, nil
+	}
+
+	// Longer than the target may wait for its own config to be current, so that its
+	// answer comes back rather than a deadline, with time left for a demotion.
+	fwdCtx, cancel := context.WithTimeout(context.Background(), configCurrencyWait+10*time.Second)
 	defer cancel()
 
 	// Forward with NodeId = targetID so the remote resolves it as its own local node
@@ -6974,6 +6987,14 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 	if !resp.Success {
 		// It refused, so nothing about it changed and there is nothing to record.
 		return resp, nil
+	}
+
+	// And the other way round: the next change made here has to build on the version the
+	// target just published, not on the one before it.
+	if _, _, err := s.pullConfigFrom(targetID); err != nil {
+		s.logger.Warn("Maintenance: could not fetch the config the target published; trying again",
+			"target", targetID, "error", err)
+		s.startConfigPull(targetID, configStaleSuperseded, 0)
 	}
 
 	// Reflect the state change in our local member list so status is correct here too
@@ -7002,6 +7023,34 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 	return resp, nil
 }
 
+// sendConfigTo pushes this node's config to one peer and waits for it to be applied. A
+// peer that holds this version, or a newer one, is not an error: it is not behind.
+func (s *Server) sendConfigTo(peer *client.Client) error {
+	s.RLock()
+	stamp := s.loadConfigStamp()
+	localID, _ := s.config.GetLocalNodeUUID()
+	payload, err := buildFullConfigPayload(s.config, s.memberStatesForBroadcast(), s.clusterEpoch, s.leaderID, localID, stamp)
+	s.RUnlock()
+	if err != nil {
+		return err
+	}
+	if stamp.isEmpty() {
+		// Nothing has changed since this node started, so there is nothing the peer
+		// could lack, and a config without a version would be taken over a newer one.
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), configSyncTimeoutFor(len(payload)))
+	defer cancel()
+	resp, err := peer.Server().ConfigSync(ctx, &rpc.ConfigSyncRequest{Config: payload})
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		return errors.New(resp.Message)
+	}
+	return nil
+}
+
 // publishOwnMaintenance records whether this node is in maintenance and sends that to
 // the cluster as a new config version. The flag is node-owned but is part of the config
 // every node holds and fingerprints, so saving it only here leaves the others
@@ -7010,18 +7059,23 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 // Published even when the value is the one already held: the peers may still hold the
 // other one from a build that never sent it, and repeating the command is how an
 // operator puts that right.
-func (s *Server) publishOwnMaintenance(localID string, enable bool) {
+//
+// Returns what to add to the answer: a flag that could not be saved is still in force and
+// still published, but a restart would bring the old one back.
+func (s *Server) publishOwnMaintenance(localID string, enable bool) (warning string) {
 	s.Lock()
 	defer s.Unlock()
 	node := s.config.Nodes[localID]
 	if node == nil {
-		return
+		return ""
 	}
 	node.Maintenance = enable
 	if err := s.config.Save(); err != nil {
 		s.logger.Warn("Maintenance: failed to persist the maintenance flag", "maintenance", enable, "error", err)
+		warning = fmt.Sprintf("; WARNING: this was not saved on the node and a restart may undo it: %v", err)
 	}
 	s.markConfigDirty()
+	return warning
 }
 
 // setMaintenanceLocal enters or exits maintenance on the local node.
@@ -7044,8 +7098,8 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 		currentStatus := member.GetStatus()
 
 		if currentStatus == membership.StatusMaintenance {
-			s.publishOwnMaintenance(localID, true)
-			return &rpc.SetMaintenanceResponse{Success: true, Message: "node is already in maintenance mode"}, nil
+			warning := s.publishOwnMaintenance(localID, true)
+			return &rpc.SetMaintenanceResponse{Success: true, Message: "node is already in maintenance mode" + warning}, nil
 		}
 
 		// Refuse if this would leave no available nodes
@@ -7083,7 +7137,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 			}
 		}
 
-		s.publishOwnMaintenance(localID, true)
+		warning := s.publishOwnMaintenance(localID, true)
 		if err := member.EnterMaintenance(); err != nil {
 			return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
 		}
@@ -7096,11 +7150,11 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 		putStatusMap(states)
 
 		s.logger.Info("Node entered maintenance mode")
-		return &rpc.SetMaintenanceResponse{Success: true, Message: fmt.Sprintf("node %s is now in maintenance mode", localID)}, nil
+		return &rpc.SetMaintenanceResponse{Success: true, Message: fmt.Sprintf("node %s is now in maintenance mode", localID) + warning}, nil
 	}
 
 	// Exit maintenance
-	s.publishOwnMaintenance(localID, false)
+	warning := s.publishOwnMaintenance(localID, false)
 	if err := member.ExitMaintenance(); err != nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
 	}
@@ -7113,7 +7167,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 	putStatusMap(states)
 
 	s.logger.Info("Node exited maintenance mode")
-	return &rpc.SetMaintenanceResponse{Success: true, Message: fmt.Sprintf("node %s returned to passive — eligible for promotion", localID)}, nil
+	return &rpc.SetMaintenanceResponse{Success: true, Message: fmt.Sprintf("node %s returned to passive — eligible for promotion", localID) + warning}, nil
 }
 
 // SetCapacity implements CLI.SetCapacity. Capacity is a config-only setting:
@@ -8529,7 +8583,8 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 	// never: it flows continuously, where a full config only follows a mutation.
 	// A hash that cannot be computed is left off entirely rather than sent empty,
 	// so the receiver treats it as unknown instead of comparing against "".
-	if hash, err := sharedConfigHash(s.currentConfig()); err != nil {
+	cfg := s.currentConfig()
+	if hash, err := sharedConfigHash(cfg); err != nil {
 		s.logger.Warn("CLUSTER_STATE: could not fingerprint the config; peers "+
 			"cannot detect divergence from this node until it succeeds", "error", err)
 	} else if hash != "" {
@@ -8543,7 +8598,7 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 		payload["config_origin"] = stamp.origin
 	}
 
-	localID, _ := s.config.GetLocalNodeUUID()
+	localID, _ := cfg.GetLocalNodeUUID()
 
 	if localID != "" {
 		if localMember := s.memberList.GetMemberByID(localID); localMember != nil {
@@ -8551,7 +8606,7 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 			// operations rather than one locked region: nothing needs the clear
 			// and the self-report to be atomic with each other, because no mode
 			// does both.
-			if s.config.Pulse.Mode != "active-active" {
+			if cfg.Pulse.Mode != "active-active" {
 				// A non-active node cannot host floating IPs — the IP monitor
 				// enforces that on the interface — so clear any stale claim before
 				// reporting state. Otherwise peers keep counting these IPs as
@@ -8604,8 +8659,12 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 	// Broadcast to peers best-effort using connection pool. All at once: the
 	// health-check pass waits for this, twice when a member goes, and one peer that is
 	// down costs the full 2s. Waited for, so a peer never gets two of them out of order.
+	//
+	// The config is read again, under the lock: the sync just above can start a pull, and
+	// that replaces it.
+	cfg = s.currentConfig()
 	var peers sync.WaitGroup
-	for peerID, node := range s.config.Nodes {
+	for peerID, node := range cfg.Nodes {
 		if peerID == localID {
 			continue
 		}
