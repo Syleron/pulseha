@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,6 +332,41 @@ func TestMaintenanceKeepsAChangeMadeAroundIt(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// fullDiskPeer cannot store a config, and records whether it was asked for anything else.
+type fullDiskPeer struct {
+	rpc.UnimplementedServerServer
+	asked atomic.Bool
+}
+
+func (p *fullDiskPeer) ConfigSync(context.Context, *rpc.ConfigSyncRequest) (*rpc.ConfigSyncResponse, error) {
+	return &rpc.ConfigSyncResponse{Message: "failed to save synchronized configuration: no space left on device"}, nil
+}
+
+func (p *fullDiskPeer) SetMaintenance(context.Context, *rpc.SetMaintenanceRequest) (*rpc.SetMaintenanceResponse, error) {
+	p.asked.Store(true)
+	return &rpc.SetMaintenanceResponse{Success: true}, nil
+}
+
+// A target that cannot take this node's config would publish without it, so it is not
+// asked, and the operator is told what does work.
+func TestMaintenanceOfANodeThatCannotStoreAConfigSaysWhatToDo(t *testing.T) {
+	s := maintenanceAlone(t)
+	peer := &fullDiskPeer{}
+	host, port, err := net.SplitHostPort(serveVoter(t, peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointAt(s, "node-a", host, port)
+
+	resp, err := s.SetMaintenance(context.Background(), &rpc.SetMaintenanceRequest{NodeId: "node-a", Enable: true})
+	if err != nil || resp.Success || !strings.Contains(resp.Message, "no space left") || !strings.Contains(resp.Message, "run the command on that node") {
+		t.Errorf("SetMaintenance = %+v, %v; want a refusal with the reason and what to do", resp, err)
+	}
+	if peer.asked.Load() {
+		t.Error("the target was asked although it could not take this node's config")
 	}
 }
 

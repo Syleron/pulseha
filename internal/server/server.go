@@ -7046,7 +7046,9 @@ func (s *Server) sendConfigTo(peer *client.Client) error {
 		return err
 	}
 	if !resp.Success {
-		return errors.New(resp.Message)
+		// Reachable, but it cannot store a config: a full or read-only disk. A node like
+		// that is one an operator wants out of service, and asked directly it still goes.
+		return fmt.Errorf("%s; run the command on that node instead", resp.Message)
 	}
 	return nil
 }
