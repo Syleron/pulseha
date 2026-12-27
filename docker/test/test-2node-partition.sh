@@ -80,8 +80,10 @@ iface_for() {
         | awk -v ip="$2" '$4 ~ "^"ip"/" {print $2; exit}'
 }
 
+# Not grep -q: it leaves at the first match, `docker exec` then dies on the closed
+# pipe, and pipefail turns an address that is there into one that is not.
 holds_ip() {
-    docker exec "$1" ip -4 -o addr show 2>/dev/null | grep -qE "inet ${2}/"
+    docker exec "$1" ip -4 -o addr show 2>/dev/null | grep -E "inet ${2}/" >/dev/null
 }
 
 # node_id for a hostname, out of `pulsectl status --json`.

@@ -3,6 +3,7 @@ package membership
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 // Consolidating a two-node split-brain used to leave the group dark on a cluster
@@ -113,4 +114,37 @@ func TestConsolidationAnnouncesOnTheSurvivor(t *testing.T) {
 			t.Errorf("expected the corrected state to be broadcast anyway, got %q", stub.broadcastLeader)
 		}
 	})
+}
+
+// The survivor may well have announced in the 30s before the split healed -- when its
+// peer left Maintenance, say -- and the server drops a second announcement in that time
+// unless told that another node held the addresses since. The node just demoted did.
+//
+// The pass after it sees the same demotion as a change of status. That one must not
+// count as contested again, or every heal announces the whole group twice.
+func TestConsolidationSaysTheAddressesWereHeldElsewhere(t *testing.T) {
+	group := []string{"10.0.0.1/24"}
+	a := newAATestMember("node-a", "host-a", StatusActive, group)
+	b := newAATestMember("node-b", "host-b", StatusUnknown, group)
+	h, stub := newAPTestChecker("node-a", a, b)
+
+	h.announceOnPeerDemotion(h.members.Members) // the split: b out of sight
+	b.Status = StatusActive                     // healed, both holding
+	before := time.Now()
+	if !h.enforceSingleActive(h.members.Members) {
+		t.Fatal("expected consolidation to report a demotion")
+	}
+	h.announceOnPeerDemotion(h.members.Members) // the next pass
+
+	if len(stub.contestedAt) != 2 {
+		t.Fatalf("%d announcements asked for, want consolidation's and the next pass's", len(stub.contestedAt))
+	}
+	if stub.contestedAt[0].Before(before) {
+		t.Errorf("consolidation said the addresses were last held elsewhere at %v, before the demotion at %v",
+			stub.contestedAt[0], before)
+	}
+	if !stub.contestedAt[1].Before(stub.contestedAt[0]) {
+		t.Errorf("the next pass said %v, after consolidation's announcement at %v; it would be made twice",
+			stub.contestedAt[1], stub.contestedAt[0])
+	}
 }

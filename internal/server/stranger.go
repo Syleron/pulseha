@@ -249,7 +249,7 @@ func (s *Server) addressHeldPastActive(ctx context.Context, cfg *config.Config, 
 // they are, and reports one that is a stranger. except are not asked.
 func (s *Server) findStranger(ctx context.Context, cfg *config.Config, except ...string) error {
 	var unreachable []string
-	for id, m := range s.memberList.MembersSnapshot() {
+	for id, m := range s.memberList.CandidatesSnapshot() {
 		if m.GetStatus() == membership.StatusUnknown && !slices.Contains(except, id) {
 			unreachable = append(unreachable, id)
 		}

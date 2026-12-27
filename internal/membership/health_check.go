@@ -71,8 +71,10 @@ type ServerReference interface {
 	// Demotion orchestration; releases every group IP the node could host
 	MakePassive(ctx context.Context, req *rpc.MakePassiveRequest) (*rpc.MakePassiveResponse, error)
 	// Re-announcement of the addresses a node is configured to hold, for when the
-	// segment's idea of who owns them has gone stale without any address moving
-	AnnounceNodeIPs(nodeID string) error
+	// segment's idea of who owns them has gone stale without any address moving.
+	// contestedAt is the last moment another node may have held them, zero when
+	// there is no sign that one did; see the method for what turns on it.
+	AnnounceNodeIPs(nodeID string, contestedAt time.Time) error
 	// Re-broadcast of the current config, for the periodic reconcile below
 	RequestConfigReconcile()
 	// The addresses in plan, node id to addresses, that another host still answers
@@ -82,6 +84,10 @@ type ServerReference interface {
 	// The target of a live handoff this node is part of — orchestrating it, or
 	// demoted by it — or "" when there is none (GitHub #286).
 	HandoffInProgress() string
+	// Addresses orphan redistribution must leave alone, because the Witness
+	// says a peer this node cannot see is still serving them, or a Ruling took
+	// them from this node. Never blocks; empty without a Witness (ADR-0008).
+	WitnessHeldBack() map[string]bool
 }
 
 // reconcileConfigAcrossPeers re-broadcasts the coordinator's config once a
@@ -133,7 +139,7 @@ func (h *HealthChecker) Coordinator() string {
 	if h.members == nil {
 		return ""
 	}
-	return clusterCoordinator(h.members.MembersSnapshot(), h.failoverGrace())
+	return clusterCoordinator(h.members.CandidatesSnapshot(), h.failoverGrace())
 }
 
 // HealthCheck represents the result of a health check
@@ -152,10 +158,10 @@ type HealthChecker struct {
 	stopChan    chan struct{}
 	stopOnce    sync.Once // Ensure we only close stopChan once
 	logger      *log.Logger
-	// lastPeerStatuses is the previous pass's view of every OTHER member, so a status
+	// lastPeerViews is the previous pass's view of every OTHER member, so a status
 	// change can be detected regardless of which node originated it. Only read and
-	// written from the health-check goroutine, under the same lock as the pass.
-	lastPeerStatuses map[string]MemberStatus
+	// written from the reconciliation pass, of which one runs at a time.
+	lastPeerViews map[string]peerView
 
 	// ready and stopped are atomic rather than plain fields under the health
 	// checker's own RWMutex, because IsRunning is read from a caller that already
@@ -204,10 +210,9 @@ type HealthChecker struct {
 	// when a node first becomes unresolved.
 	//
 	// It exists to bound a cost the previous version did not: the deep check
-	// makes a gRPC call with a 2s deadline, performHealthChecks holds this
-	// checker's write lock for its whole body, and members are checked
-	// serially. Deep-checking an unresolved node *every* cycle therefore
-	// stretched every pass by up to two seconds per wedged peer -- and a
+	// makes a gRPC call with a 2s deadline, and a pass lasts as long as its
+	// slowest check. Deep-checking an unresolved node *every* cycle therefore
+	// stretched every pass by up to two seconds -- and a
 	// wedged-but-listening peer is exactly the case that keeps a node
 	// unresolved, so the cost applied precisely when the feature was working.
 	// The whole cluster's health-check rate dropped with it, delaying detection
@@ -423,6 +428,13 @@ func (h *HealthChecker) performHealthChecks() {
 		}
 	}
 
+	// Every peer is probed at once, and each answer is acted on as it arrives. One
+	// after another, a member that is down held up everything behind it by up to 2s,
+	// so a Witness that was only switched off delayed noticing a dead Active.
+	//
+	// Buffered for every probe, so none is left blocked on a send.
+	probes := make(chan memberProbe, memberCount)
+	probing := 0
 	for _, member := range membersSnapshot {
 		// If this is the local node, just update its health check time
 		if member.IsLocal() {
@@ -456,9 +468,7 @@ func (h *HealthChecker) performHealthChecks() {
 		// answered. A node whose deep check could not be *completed* also stays
 		// unreachable, but is re-checked on the next cycle rather than the fifth;
 		// see membershipUnresolved for why that distinction is not the same one.
-		startTime := time.Now()
-		var isReachable bool
-		reportedRole := StatusUnknown
+		//
 		// The scheduled deep check, or the single immediate retry a node earns
 		// when it first becomes unresolved. Per member, not per pass: one slow
 		// peer must not drag every other node onto the expensive path.
@@ -470,39 +480,31 @@ func (h *HealthChecker) performHealthChecks() {
 		// reads "no Active" — which is how a daemon one second into a restart
 		// elected itself and demoted a healthy Active holding all 118 addresses.
 		// Gated on the dial so a down peer stays on the cheap path: the deep
-		// check's 2s deadline runs under this lock. A peer the last deep check
-		// rejected or could not resolve already has its own handling below.
-		var dialed, dialReachable bool
-		if !deep && wasUnknown && passCfg != nil && passCfg.Pulse.Mode == "active-passive" &&
-			!h.membershipCheckFailed[member.ID] && !h.membershipUnresolved[member.ID] {
-			dialed = true
-			dialReachable = h.checkNodeConnectivity(member)
-			deep = dialReachable
-			if deep {
-				h.logger.Debugf("Node %s answers but its role is unknown; asking for it now", member.Hostname)
-			}
-		}
+		// check's 2s deadline holds up the end of the pass. A peer the last deep
+		// check rejected or could not resolve already has its own handling below.
+		askRole := !deep && wasUnknown && passCfg != nil && passCfg.Pulse.Mode == "active-passive" &&
+			!h.membershipCheckFailed[member.ID] && !h.membershipUnresolved[member.ID]
 
-		if deep {
+		probing++
+		go func(member *Member) {
+			probe := h.probeMember(member, deep, askRole)
+			probe.wasUnknown = wasUnknown
+			probes <- probe
+		}(member)
+	}
+
+	for ; probing > 0; probing-- {
+		probe := <-probes
+		member, isReachable := probe.member, probe.reachable
+		wasUnknown, reportedRole, responseTime := probe.wasUnknown, probe.role, probe.took
+
+		if probe.deep {
 			// One-shot. A node that stays unresolved falls back to the
 			// scheduled cadence and is held Unknown by the cheap branch below,
 			// which costs nothing.
 			delete(h.membershipRetry, member.ID)
-			h.logger.Debugf("About to deep-check cluster membership for %s (IP:%s Port:%s)", member.Hostname, member.IP, member.Port)
-			verdict, role := h.membershipOf(member)
-			reportedRole = role
-			if verdict == membershipConfirmed && role != StatusUnknown {
-				member.ObserveRole(role, time.Now())
-			}
 
-			// Only a confirmed membership counts as reachable. Neither a
-			// rejection nor an unresolved check falls back to the TCP dial: a
-			// listening socket outlives a wedged daemon (#56, #79), so
-			// answering "reachable" on the strength of TCP alone would hide
-			// exactly the failure this daemon is most prone to.
-			isReachable = verdict == membershipConfirmed
-
-			switch verdict {
+			switch probe.verdict {
 			case membershipConfirmed:
 				delete(h.membershipCheckFailed, member.ID)
 				delete(h.membershipUnresolved, member.ID)
@@ -527,12 +529,6 @@ func (h *HealthChecker) performHealthChecks() {
 				h.membershipUnresolved[member.ID] = true
 			}
 		} else {
-			h.logger.Debugf("About to check connectivity for %s (IP:%s Port:%s)", member.Hostname, member.IP, member.Port)
-			if dialed {
-				isReachable = dialReachable // already dialled above; do not pay for a refusal twice
-			} else {
-				isReachable = h.checkNodeConnectivity(member)
-			}
 			// A node the last deep check placed in a different cluster stays
 			// unreachable however well it answers a TCP dial -- and so does one
 			// whose deep check could not be completed. A listening socket
@@ -546,7 +542,6 @@ func (h *HealthChecker) performHealthChecks() {
 				isReachable = false
 			}
 		}
-		responseTime := time.Since(startTime)
 		h.logger.Debugf("Connectivity check result for %s: reachable=%v, responseTime=%v", member.Hostname, isReachable,
 			responseTime)
 
@@ -555,9 +550,10 @@ func (h *HealthChecker) performHealthChecks() {
 		// here unconditionally, immediately before the branch below decided the
 		// member was unreachable — so the field recorded whether a member had
 		// ever responded, not when it last did, and every consumer measuring
-		// silence with it was reading a constant.
-		if isReachable {
-			member.LastHCResponse = time.Now()
+		// silence with it was reading a constant. And stamped with when it answered,
+		// which can be a while before this pass gets round to saying so.
+		if isReachable && probe.at.After(member.LastHCResponse) {
+			member.LastHCResponse = probe.at
 		}
 
 		if !isReachable {
@@ -604,6 +600,7 @@ func (h *HealthChecker) performHealthChecks() {
 		// UpdateConfig. See passCfg above.
 		hcCfg := passCfg
 		if hcCfg == nil {
+			member.mu.Unlock()
 			continue
 		}
 		autoFailback := hcCfg.Pulse.AutoFailback
@@ -624,6 +621,8 @@ func (h *HealthChecker) performHealthChecks() {
 			member.setStatusLocked(recoveredStatus(mode))
 			statusChanges = append(statusChanges, fmt.Sprintf("%s restored to %s", member.Hostname, StatusToString(member.Status)))
 		} else if member.Status == StatusUnknown {
+			// setStatusLocked applies the Witness role: in active-active the
+			// recovery default is Active, which a returning Witness must not get.
 			member.setStatusLocked(recoveredStatus(mode))
 			statusChanges = append(statusChanges, fmt.Sprintf("%s recovered to %s",
 				member.Hostname, StatusToString(member.Status)))
@@ -765,6 +764,59 @@ func (h *HealthChecker) performHealthChecks() {
 	}
 }
 
+// memberProbe is what one health check of one peer found.
+type memberProbe struct {
+	member *Member
+	// wasUnknown is the member's status before it was asked.
+	wasUnknown bool
+	// deep is whether the peer was asked about its cluster, not only dialled;
+	// verdict and role are its answer, and mean nothing otherwise.
+	deep      bool
+	verdict   membershipVerdict
+	role      MemberStatus
+	reachable bool
+	at        time.Time // when the check finished
+	took      time.Duration
+}
+
+// probeMember checks one peer over the network: the deep check, or a dial that is
+// followed by the deep check when askRole is set and the peer answers.
+//
+// Runs beside the other members' probes, while the pass holds h's lock on their
+// behalf, so it must neither take that lock nor touch what it guards. What the
+// answer means for the membership latches is for the pass to decide.
+func (h *HealthChecker) probeMember(member *Member, deep, askRole bool) memberProbe {
+	start := time.Now()
+	probe := memberProbe{member: member, deep: deep, role: StatusUnknown}
+
+	if !deep {
+		h.logger.Debugf("About to check connectivity for %s (IP:%s Port:%s)", member.Hostname, member.IP, member.Port)
+		probe.reachable = h.checkNodeConnectivity(member)
+		if askRole && probe.reachable {
+			h.logger.Debugf("Node %s answers but its role is unknown; asking for it now", member.Hostname)
+			probe.deep = true
+		}
+	}
+	if probe.deep {
+		h.logger.Debugf("About to deep-check cluster membership for %s (IP:%s Port:%s)", member.Hostname, member.IP, member.Port)
+		probe.verdict, probe.role = h.membershipOf(member)
+		if probe.verdict == membershipConfirmed && probe.role != StatusUnknown {
+			member.ObserveRole(probe.role, time.Now())
+		}
+
+		// Only a confirmed membership counts as reachable. Neither a
+		// rejection nor an unresolved check falls back to the TCP dial: a
+		// listening socket outlives a wedged daemon (#56, #79), so
+		// answering "reachable" on the strength of TCP alone would hide
+		// exactly the failure this daemon is most prone to.
+		probe.reachable = probe.verdict == membershipConfirmed
+	}
+
+	probe.at = time.Now()
+	probe.took = probe.at.Sub(start)
+	return probe
+}
+
 // getCurrentLeaderID returns the ID of the current active node if any
 func (h *HealthChecker) getCurrentLeaderID() string {
 	members := h.members.MembersSnapshot()
@@ -883,9 +935,16 @@ func (h *HealthChecker) startReconcilePassLocked() {
 func (h *HealthChecker) checkForActiveNodeFailure() {
 	h.logger.Debug("ACTIVE_CHECK: Starting active node failure check")
 
+	// Everything below acts on the cluster, and the Witness only watches it (ADR-0008).
+	// Taking it out of the candidates did not stop it acting on them: with the Active out
+	// of its sight, a healthy pair showed it one Passive node, and it elected that one.
+	if h.localIsWitness() {
+		return
+	}
+
 	h.nextReconcileCycle()
 
-	members := h.members.MembersSnapshot()
+	members := h.members.CandidatesSnapshot()
 	config := h.members.Config()
 
 	// Find the active node
@@ -926,6 +985,14 @@ func (h *HealthChecker) checkForActiveNodeFailure() {
 	}
 
 	h.logger.Debug("ACTIVE_CHECK: Active node found", "hostname", activeMember.Hostname, "nodeID", activeMember.ID)
+
+	// This node is never out of its own reach. Its LastHCResponse is the start of its last
+	// pass, and a pass that has just lost a peer can outlast the limit: the 2s deep check,
+	// then two broadcasts that each wait 2s for it. Read as silence, that made a healthy
+	// Active mark itself Unknown, which no election will promote.
+	if localID, err := h.localNodeID(); err == nil && activeMember.ID == localID {
+		return
+	}
 
 	// Check if the active node has been unreachable for too long
 	member := activeMember
@@ -1033,6 +1100,16 @@ func (h *HealthChecker) localNodeID() (string, error) {
 	return cfg.GetLocalNodeUUID()
 }
 
+// localIsWitness reports whether this node is the cluster's Witness.
+func (h *HealthChecker) localIsWitness() bool {
+	id, err := h.localNodeID()
+	if err != nil {
+		return false
+	}
+	local := h.members.GetMemberByID(id)
+	return local != nil && local.IsWitness()
+}
+
 // makePassiveTimeout bounds a demotion issued by the consolidation invariant,
 // sized to the group it makes the target release.
 func (h *HealthChecker) makePassiveTimeout() time.Duration {
@@ -1047,22 +1124,33 @@ func (h *HealthChecker) makePassiveTimeout() time.Duration {
 	return DemotionTimeoutFor(total)
 }
 
-// enforceSingleActive keeps the active-passive invariant that at most one node
-// is Active. Consolidating only when the mode changes cannot hold it: anything
-// that promotes a node afterwards — a late BringUpIP reaching a peer that still
-// believes the cluster is active-active, an election racing the switch — leaves
-// two Actives, and in active-passive every Active expects *all* the group IPs
-// on its interfaces, so the two ARP-fight over every floating IP. Checking each
-// cycle means such a promotion is undone on the next one.
+// peerView is what a reconciliation pass saw of one peer.
+type peerView struct {
+	status MemberStatus
+	// at is that pass, and answeredAt the last one that saw the peer in any status
+	// but Unknown; zero if none has.
+	at, answeredAt time.Time
+}
+
+// peerCouldPromoteAfter is how long a peer has to have been out of sight before it
+// may have promoted itself meanwhile.
 //
-// Only the coordinator acts, so peers can't issue conflicting demotions, and
-// the survivor is ConsolidationTarget — the same choice SetMode makes — so the
-// decision is stable across cycles and nodes. Demotion goes through the
-// MakePassive RPC because that releases every group IP the node could host
-// rather than only the ones recorded against it: a node promoted by election
-// holds them all while its ActiveIPs is still empty.
-//
-// Returns true if any node was demoted.
+// A peer that loses this node has to notice, dial it and wait out that dial, 3s,
+// before it promotes. A peer that was only slow to answer one check is back in about
+// 4s, the check's own 2s deadline included.
+const peerCouldPromoteAfter = 5 * time.Second
+
+// contestedAt is the last moment a peer now unable to hold floating IPs may have held
+// them, going by the pass before: when it was last seen Active, or last out of sight if
+// that lasted long enough for it to have promoted. Zero when there is no sign it did.
+func (v peerView) contestedAt(now time.Time) time.Time {
+	if v.status == StatusActive ||
+		(v.status == StatusUnknown && now.Sub(v.answeredAt) >= peerCouldPromoteAfter) {
+		return v.at
+	}
+	return time.Time{}
+}
+
 // announceOnPeerDemotion re-announces this node's floating IPs when a peer stops being able to
 // hold them, so the segment stops pointing at a node that has just let them go.
 //
@@ -1105,10 +1193,12 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 		return
 	}
 
-	previous := h.lastPeerStatuses
-	current := make(map[string]MemberStatus, len(members))
+	now := time.Now()
+	previous := h.lastPeerViews
+	current := make(map[string]peerView, len(members))
 
 	localIsActive := false
+	var contestedAt time.Time
 	demoted := make([]string, 0, 1)
 
 	for id, member := range members {
@@ -1120,7 +1210,12 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 			localIsActive = status == StatusActive
 			continue
 		}
-		current[id] = status
+		prev, seen := previous[id]
+		view := peerView{status: status, at: now, answeredAt: prev.answeredAt}
+		if status != StatusUnknown {
+			view.answeredAt = now
+		}
+		current[id] = view
 
 		if status != StatusPassive && status != StatusMaintenance {
 			continue
@@ -1128,12 +1223,15 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 		// A peer present in the previous view under a different status is the edge. A peer
 		// not in it at all is this node's first pass, where there is no transition to react
 		// to and announcing would fire on every daemon start.
-		if prev, seen := previous[id]; seen && prev != status {
+		if seen && prev.status != status {
 			demoted = append(demoted, id)
+			if at := prev.contestedAt(now); at.After(contestedAt) {
+				contestedAt = at
+			}
 		}
 	}
 
-	h.lastPeerStatuses = current
+	h.lastPeerViews = current
 
 	if len(demoted) == 0 || !localIsActive {
 		return
@@ -1141,7 +1239,7 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 
 	h.logger.Info("ACTIVE_CHECK: peer can no longer hold floating IPs, re-announcing",
 		"demoted_peers", demoted)
-	if err := h.server.AnnounceNodeIPs(localID); err != nil {
+	if err := h.server.AnnounceNodeIPs(localID, contestedAt); err != nil {
 		// The addresses are up here either way; a failed announcement leaves the stale ARP
 		// entries rather than creating a new fault, so the pass continues.
 		h.logger.Error("ACTIVE_CHECK: failed to re-announce floating IPs after a peer was demoted",
@@ -1149,6 +1247,22 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 	}
 }
 
+// enforceSingleActive keeps the active-passive invariant that at most one node
+// is Active. Consolidating only when the mode changes cannot hold it: anything
+// that promotes a node afterwards — a late BringUpIP reaching a peer that still
+// believes the cluster is active-active, an election racing the switch — leaves
+// two Actives, and in active-passive every Active expects *all* the group IPs
+// on its interfaces, so the two ARP-fight over every floating IP. Checking each
+// cycle means such a promotion is undone on the next one.
+//
+// Only the coordinator acts, so peers can't issue conflicting demotions, and
+// the survivor is ConsolidationTarget — the same choice SetMode makes — so the
+// decision is stable across cycles and nodes. Demotion goes through the
+// MakePassive RPC because that releases every group IP the node could host
+// rather than only the ones recorded against it: a node promoted by election
+// holds them all while its ActiveIPs is still empty.
+//
+// Returns true if any node was demoted.
 func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 	if cycles, _ := h.reconcileCounters(); cycles < reconcileGraceCycles || h.server == nil {
 		return false
@@ -1246,7 +1360,10 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 	// the same order as the single MakePassive above it, and this pass already runs
 	// server calls of that length under the health-checker lock — see #79 for why the
 	// lock held across them is a known and separately-tracked problem.
-	if err := h.server.AnnounceNodeIPs(target.ID); err != nil {
+	//
+	// Contested as of now: the node just demoted held these addresses until this
+	// moment, so whatever the target announced earlier is no longer the last word.
+	if err := h.server.AnnounceNodeIPs(target.ID, time.Now()); err != nil {
 		// The addresses are up on the target either way; this leaves the stale ARP
 		// entries in place rather than creating a new fault, so the pass continues.
 		h.logger.Error("ACTIVE_CHECK: failed to re-announce floating IPs after consolidation",
@@ -1565,6 +1682,23 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 	}
 
 	orphaned := orphanedGroupIPs(cfg.Groups, hosted)
+	// An address is orphaned when no node this one can see holds it. The Witness
+	// can see further: what it says a peer is still serving is not orphaned, only
+	// cut off from here, and taking it would make an overlap to rule on.
+	if h.server != nil {
+		if held := h.server.WitnessHeldBack(); len(held) > 0 {
+			kept := orphaned[:0]
+			for _, ip := range orphaned {
+				if !held[ip] {
+					kept = append(kept, ip)
+				}
+			}
+			if dropped := len(orphaned) - len(kept); dropped > 0 {
+				h.logger.Info("ACTIVE_CHECK: leaving addresses the Witness says are still served", "count", dropped)
+			}
+			orphaned = kept
+		}
+	}
 	if len(orphaned) == 0 {
 		return false
 	}
@@ -1889,7 +2023,7 @@ func (h *HealthChecker) electNewActiveNode() {
 // findElectionCoordinator returns the ID of the node that should coordinate elections
 func (h *HealthChecker) findElectionCoordinator() string {
 	var coordinatorID string
-	for nodeID, member := range h.members.MembersSnapshot() {
+	for nodeID, member := range h.members.CandidatesSnapshot() {
 		member.mu.Lock()
 		status := member.Status
 		member.mu.Unlock()
@@ -1931,7 +2065,7 @@ func (h *HealthChecker) selectBestCandidate() *Member {
 		carriers = nodesCarryingAddresses(cfg)
 	}
 
-	for _, member := range h.members.MembersSnapshot() {
+	for _, member := range h.members.CandidatesSnapshot() {
 		member.mu.Lock()
 		status := member.Status
 		latencyStr := member.Latency
@@ -2228,6 +2362,13 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 			role = StatusPassive
 		case rpc.MemberStatusEnum_MEMBER_STATUS_MAINTENANCE:
 			role = StatusMaintenance
+		case rpc.MemberStatusEnum_MEMBER_STATUS_WITNESS:
+			// Without this a Witness that answers is a peer whose role is
+			// unknown, which is re-asked every cycle and held Unknown (#276's
+			// path): it never reads as up, so it never reads as arbitrating.
+			// Safe to accept from anyone, since setStatusLocked gives Witness
+			// only to a member whose config makes it one (ADR-0008).
+			role = StatusWitness
 		}
 	}
 	return membershipConfirmed, role
@@ -2367,7 +2508,7 @@ func (h *HealthChecker) calculateElectionBackoffWithRole(localNodeID string) (ti
 
 	// Get list of all available nodes that could participate in election
 	var availableNodes []string
-	for _, member := range h.members.MembersSnapshot() {
+	for _, member := range h.members.CandidatesSnapshot() {
 		member.mu.Lock()
 		status := member.Status
 		nodeID := member.ID
@@ -2427,6 +2568,10 @@ func statusToString(status MemberStatus) string {
 
 func (h *HealthChecker) tryAutomaticPromotion(candidate *Member) bool {
 	if candidate == nil {
+		return false
+	}
+	// Every automatic promotion comes through here, whatever decided on it.
+	if h.localIsWitness() {
 		return false
 	}
 	server := h.server

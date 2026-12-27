@@ -64,7 +64,7 @@ func (s *Server) whyNotRemove(ctx context.Context, id string) error {
 func (s *Server) whyNotConsolidate(ctx context.Context) (target *membership.Member, why error) {
 	cfg := s.currentConfig()
 	_, electedNode := s.convergenceMetadata()
-	target = membership.ConsolidationTarget(s.memberList.MembersSnapshot(), electedNode)
+	target = membership.ConsolidationTarget(s.memberList.CandidatesSnapshot(), electedNode)
 	if target == nil {
 		return nil, nil
 	}
@@ -100,7 +100,7 @@ func interrupted(ctx context.Context) error {
 
 func (s *Server) otherMembers(cfg *config.Config) []string {
 	var others []string
-	for id := range s.memberList.MembersSnapshot() {
+	for id := range s.memberList.CandidatesSnapshot() {
 		if id != cfg.Pulse.LocalNode {
 			others = append(others, id)
 		}
@@ -123,7 +123,7 @@ func (s *Server) unservedAddresses(cfg *config.Config, strangers map[string]erro
 	s.RUnlock()
 
 	served := make(map[string]bool)
-	for id, m := range s.memberList.MembersSnapshot() {
+	for id, m := range s.memberList.CandidatesSnapshot() {
 		claim := m.Claim()
 		if strangers[id] != nil || claim.Status == membership.StatusUnknown {
 			continue
@@ -150,7 +150,7 @@ func (s *Server) unservedAddresses(cfg *config.Config, strangers map[string]erro
 // that no member carries cannot be placed, so it is not asked about.
 func (s *Server) stillHeldPast(ctx context.Context, cfg *config.Config, strangers map[string]error, ips []string, askFirst string) error {
 	var rest []string
-	for id, m := range s.memberList.MembersSnapshot() {
+	for id, m := range s.memberList.CandidatesSnapshot() {
 		if id != askFirst && strangers[id] == nil && cfg.Nodes[id] != nil && m.GetStatus() != membership.StatusUnknown {
 			rest = append(rest, id)
 		}

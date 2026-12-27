@@ -666,10 +666,12 @@ type joinTarget struct {
 
 	config  []byte
 	joining func()
+	version int32 // the Witness protocol version the joiner sent
 }
 
 func (m *joinTarget) Join(_ context.Context, req *rpc.JoinRequest) (*rpc.JoinResponse, error) {
 	m.joining()
+	m.version = req.WitnessProtocolVersion
 	return &rpc.JoinResponse{Success: true, NodeId: req.NodeId, ClusterConfig: m.config}, nil
 }
 
@@ -752,6 +754,10 @@ func TestJoiningUnderANewIDDoesNotVoteAgain(t *testing.T) {
 			})
 			if err != nil || !resp.Success {
 				t.Fatalf("join: %v %v", resp, err)
+			}
+			if target.version != witnessProtocolVersion {
+				t.Errorf("joined with Witness protocol version %d, want %d: a cluster with a Witness would refuse it",
+					target.version, witnessProtocolVersion)
 			}
 			cfg, err := s.voteConfig()
 			if err != nil || cfg.Pulse.LocalNode != "z" || len(cfg.Nodes) != 3 {
