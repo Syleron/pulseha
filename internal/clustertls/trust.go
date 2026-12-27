@@ -48,6 +48,12 @@ type TrustSet struct {
 	byHash map[string]string // hash -> node id, for the log line
 }
 
+// ErrPeerNotNamed is VerifyPeer's answer for a certificate the config does not
+// name, as distinct from a peer that presented none or a set that is unusable.
+// It is the one failure that says something about who is at the far end: a live
+// daemon proved it holds a key, and the key is not any member's.
+var ErrPeerNotNamed = errors.New("is not in the cluster trust set")
+
 // NewTrustSet reads the certificates out of a config's node entries.
 //
 // A node with no certificate contributes nothing and is not an error: that is the
@@ -98,8 +104,7 @@ func (t *TrustSet) VerifyPeer(rawCerts [][]byte) (string, error) {
 	if id, ok := t.byHash[hashDER(rawCerts[0])]; ok {
 		return id, nil
 	}
-	return "", fmt.Errorf("peer certificate %s is not in the cluster trust set",
-		hashDER(rawCerts[0])[:12])
+	return "", fmt.Errorf("peer certificate %s %w", hashDER(rawCerts[0])[:12], ErrPeerNotNamed)
 }
 
 // Members returns the node ids in the set, sorted, for logging.

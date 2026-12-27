@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -81,21 +82,30 @@ func (s *Server) peerCredentials() (*tls.Config, error) {
 // without it, and the caller that treats this as "peer unreachable" is treating
 // it correctly.
 func (s *Server) dialPeer(c *client.Client, ip, port string) error {
+	_, err := s.dialPeerNotingStranger(c, ip, port)
+	return err
+}
+
+// dialPeerNotingStranger is dialPeer for a caller that also needs to know
+// whether the far end turned out to hold a certificate the cluster does not
+// name. See noteUnnamedCertificate.
+func (s *Server) dialPeerNotingStranger(c *client.Client, ip, port string) (unnamed *atomic.Bool, err error) {
 	creds, err := s.peerCredentials()
 	if err != nil {
 		s.logger.Error("Refusing to connect to peer without the TLS the cluster requires",
 			"address", ip+":"+port, "error", err)
-		return err
+		return nil, err
 	}
+	unnamed = noteUnnamedCertificate(creds)
 	if err := c.Connect(ip, port, creds); err != nil {
-		return err
+		return nil, err
 	}
 	// On the daemon's logger, which honours logging_level, because internal/client's
 	// does not and a dial nobody can observe cannot be verified on an appliance
 	// (#61). Debug because peers are dialled often; the listener's own line is
 	// Info and is the one to look for first.
 	s.logger.Debug("Connected to peer", "address", ip+":"+port, "tls", creds != nil)
-	return nil
+	return unnamed, nil
 }
 
 // newClusterGRPCServer builds the inter-node gRPC server, with the cluster's TLS
@@ -235,9 +245,10 @@ func (s *Server) dropPeerConnectionsOnTermsChange(tlsRequired bool) {
 // EnforceIdentityGuard keeps this node out of failover promotion while the
 // cluster knows it by a certificate it no longer holds.
 //
-// The state: EnsureCertificates regenerated — an expiry, the 30-day renewal
-// window, a hostname change, clock skew — and on a `required` cluster the new
-// certificate is in nobody's trust set. The failure is asymmetric in a way that
+// The state: EnsureCertificates regenerated, and on a `required` cluster the new
+// certificate is in nobody's trust set. Since END-3614 it regenerates only for a
+// key pair that is missing or unreadable (ADR-0007), never for a date or a name,
+// so this is a node that lost its identity rather than one that renewed it. The failure is asymmetric in a way that
 // is not obvious from either side:
 //
 //   - peers can still reach this node. Their certificates are in *its* trust

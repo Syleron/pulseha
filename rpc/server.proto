@@ -83,6 +83,8 @@ service Server {
     rpc BringUpIP(UpIpRequest) returns (UpIpResponse) {}
     rpc BringDownIP(DownIpRequest) returns (DownIpResponse) {}
     rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse) {}
+    // Asked of a node about to be given addresses. See FindAddressHolderRequest.
+    rpc FindAddressHolder(FindAddressHolderRequest) returns (FindAddressHolderResponse) {}
     rpc Logs(LogsRequest) returns (LogsResponse) {}
     rpc Remove(RemoveRequest) returns (RemoveResponse) {}
     rpc CoordinateRemoval(CoordinateRemovalRequest) returns (CoordinateRemovalResponse) {}
@@ -131,6 +133,9 @@ message JoinResponse {
 // Leave Request/Response
 message LeaveRequest {
     string node_id = 1;
+    // Remove another node even if a machine that was reset is at its address and still
+    // holds floating IPs.
+    bool force = 2;
 }
 
 message LeaveResponse {
@@ -215,6 +220,35 @@ message PromoteRequest {
 message PromoteResponse {
     bool success = 1;
     string message = 2;
+}
+
+// FindAddressHolder Request/Response
+//
+// Whether any other host answers for the addresses the receiver is about to be
+// given, asked from the receiver's own interfaces. A node promoting another one
+// past a machine that was reset, or sharing out a failed node's addresses, cannot find
+// that out itself: it may be on other segments, or carry none of the group.
+message FindAddressHolderRequest {
+    string initiator_id = 1;
+    string cluster_token = 2;
+    // Named by the initiator, because it places them from its own config, which
+    // the receiver's may be behind.
+    repeated InterfaceAddresses addresses = 3;
+}
+
+message InterfaceAddresses {
+    string iface = 1;
+    repeated string ips = 2; // without a mask
+}
+
+message FindAddressHolderResponse {
+    // The address, the interface and the MAC that answered. Empty when none did.
+    string holder = 1;
+    // Addresses the receiver could not ask about, and why. Not the same as free.
+    repeated string unchecked_ips = 2;
+    string reason = 3;
+    // Every address that was answered for. holder describes one of them.
+    repeated string held_ips = 4;
 }
 
 // ConfigSync Request/Response
@@ -430,6 +464,15 @@ message CreateGroupResponse {
 message AddIPToGroupRequest {
     string group_name = 1;
     string ip = 2;
+    // Refuse the address if another host on the group's segment already answers
+    // for it, instead of bringing it up and announcing it over that host.
+    //
+    // Off unless asked for. The check is an ARP probe, or a neighbour solicitation
+    // for IPv6, and it is only as good as the segment's answers: a network that
+    // answers for every address (a cloud provider's virtual network, a router
+    // running proxy ARP) would have every address refused. The caller knows
+    // what it is deployed on; the daemon does not.
+    bool verify_unused = 3;
 }
 
 message AddIPToGroupResponse {

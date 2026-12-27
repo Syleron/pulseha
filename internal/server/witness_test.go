@@ -202,3 +202,28 @@ func TestTheWitnessTakesNoGroupAndNoMaintenance(t *testing.T) {
 		t.Errorf("SetMaintenance(witness) = %+v, %v; want a refusal naming the Witness", maint, err)
 	}
 }
+
+// The Witness holds no floating IPs, so a machine that was reset at the Witness's address
+// is not one a removal, a mode switch or a promotion has to wait on, whoever answers for
+// the addresses. Each of those looks for a stranger among the candidates only.
+func TestAResetWitnessBoxHoldsNothingUp(t *testing.T) {
+	passive := membership.Claim{Status: membership.StatusPassive}
+	answers := answersFor("10.0.0.1", "10.0.0.2")
+	for _, witness := range []bool{false, true} { // false: the same box as a node does hold them up
+		s := newResetMemberCluster(t, "active-active", passive, passive, answers, answers, true)
+		s.config.Nodes["c"].Witness = witness
+		s.memberList.UpdateConfig(s.config)
+		s.memberList.GetMemberByID("c").SetStatus(membership.StatusUnknown)
+		ctx := context.Background()
+
+		if err := s.whyNotRemove(ctx, "c"); (err == nil) != witness {
+			t.Errorf("witness %v: whyNotRemove = %v", witness, err)
+		}
+		if _, err := s.whyNotConsolidate(ctx); (err == nil) != witness {
+			t.Errorf("witness %v: whyNotConsolidate = %v", witness, err)
+		}
+		if err := s.findStranger(ctx, s.config); (err == nil) != witness {
+			t.Errorf("witness %v: findStranger = %v", witness, err)
+		}
+	}
+}

@@ -75,6 +75,10 @@ type ServerReference interface {
 	AnnounceNodeIPs(nodeID string) error
 	// Re-broadcast of the current config, for the periodic reconcile below
 	RequestConfigReconcile()
+	// The addresses in plan, node id to addresses, that another host still answers
+	// for. Asked only when a machine that was reset is at an unreachable member's
+	// address
+	AddressesHeldByStranger(plan map[string][]string) map[string]bool
 	// The target of a live handoff this node is part of — orchestrating it, or
 	// demoted by it — or "" when there is none (GitHub #286).
 	HandoffInProgress() string
@@ -1597,8 +1601,23 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 	}
 	orphaned = approved
 
+	// The member that held these is gone, but the machine may not be: one that was
+	// reset can still have them up, and nobody can order it to let go. Those stay
+	// orphaned, so they are asked about again on the next pass.
+	plan := h.members.PlanPlacement(orphaned)
+	if h.server != nil && len(plan) > 0 {
+		held := h.server.AddressesHeldByStranger(plan)
+		for id, ips := range plan {
+			plan[id] = slices.DeleteFunc(ips, func(ip string) bool { return held[ip] })
+		}
+		orphaned = slices.DeleteFunc(orphaned, func(ip string) bool { return held[ip] })
+		if len(orphaned) == 0 {
+			return false
+		}
+	}
+
 	h.logger.Warnf("ACTIVE_CHECK: redistributing %d orphaned floating IP(s)", len(orphaned))
-	if err := h.members.RedistributeIPs(orphaned); err != nil {
+	if err := h.members.Place(plan); err != nil {
 		h.logger.Error("ACTIVE_CHECK: failed to redistribute orphaned IPs", "error", err)
 		return false
 	}
@@ -1647,6 +1666,13 @@ func (h *HealthChecker) rebalanceActiveActive(members map[string]*Member) bool {
 
 	moved := false
 	for _, move := range moves {
+		// The check for other holders before this, and each move, take long enough for the
+		// mode to be switched. In active-passive the destination is Passive and drops what
+		// it is sent, and the source has already let it go.
+		if cfg := h.members.Config(); cfg == nil || cfg.Pulse.Mode != "active-active" {
+			h.logger.Info("ACTIVE_CHECK: the cluster is no longer active-active, not rebalancing")
+			break
+		}
 		src, dst := nodes[move.Src], nodes[move.Dst]
 
 		// Re-read under the lock: the plan came from a snapshot, and a
@@ -1901,10 +1927,32 @@ func (h *HealthChecker) findElectionCoordinator() string {
 	return coordinatorID
 }
 
+// nodesCarryingAddresses returns the nodes assigned at least one group that has an
+// address in it.
+func nodesCarryingAddresses(cfg *config.Config) map[string]bool {
+	cfg.Lock()
+	defer cfg.Unlock()
+
+	carriers := make(map[string]bool)
+	for id := range cfg.Nodes {
+		for group := range nodeHostableGroups(cfg, id) {
+			if len(cfg.Groups[group]) > 0 {
+				carriers[id] = true
+			}
+		}
+	}
+	return carriers
+}
+
 // selectBestCandidate finds the best node to promote to active
 func (h *HealthChecker) selectBestCandidate() *Member {
 	var bestCandidate *Member
 	var bestScore float64 = -1
+
+	carriers := map[string]bool{}
+	if cfg := h.members.Config(); cfg != nil && cfg.Pulse.Mode == "active-passive" {
+		carriers = nodesCarryingAddresses(cfg)
+	}
 
 	for _, member := range h.members.CandidatesSnapshot() {
 		member.mu.Lock()
@@ -1930,6 +1978,14 @@ func (h *HealthChecker) selectBestCandidate() *Member {
 			score += 25
 		} else {
 			continue
+		}
+
+		// A node that carries floating IPs outranks any that carries none, which would be
+		// Active and serve nothing. It is only a preference: with no such node to elect, as
+		// before any group is assigned, one is still elected. An unreachable node gets no
+		// credit, or it would be chosen over those that can be promoted.
+		if status == StatusPassive && carriers[member.ID] {
+			score += 100
 		}
 
 		// Small local preference
@@ -2154,6 +2210,20 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 		// Unavailable from a dead one are indistinguishable here, and neither is
 		// a statement about which cluster the peer belongs to.
 		h.logger.Warnf("checkClusterMembership: gRPC call to %s failed: %v", member.Hostname, err)
+		return membershipUnverified, StatusUnknown
+	}
+
+	// A peer echoing the token this node has just retired is a member that has
+	// not yet received the rotation, not a node from another cluster (END-3614).
+	// It refuses our request because our token is newer than its own, so this
+	// comes before the refusal is read as a rejection: a rejection latches, and
+	// for long enough with a slow hcs_interval to fail the peer over. Unverified
+	// instead, which holds it Unknown and retries next cycle -- by when the
+	// broadcast carrying the new token has normally landed.
+	if localToken != "" && resp.ClusterToken != "" && resp.ClusterToken != localToken &&
+		h.members.IsRetiredClusterToken(resp.ClusterToken, time.Now()) {
+		h.logger.Infof("checkClusterMembership: %s still holds the cluster token this node replaced; "+
+			"waiting for the new one to reach it", member.Hostname)
 		return membershipUnverified, StatusUnknown
 	}
 

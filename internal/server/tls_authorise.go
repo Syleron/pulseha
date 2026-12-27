@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/syleron/pulseha/internal/clustertls"
+	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/rpc"
 )
 
@@ -86,8 +87,26 @@ func (s *Server) authorisePeer(ctx context.Context, req interface{},
 	} else {
 		s.logger.Warn("Refused an RPC from a certificate the cluster does not name",
 			"method", info.FullMethod, "error", err)
-		return nil, status.Errorf(codes.PermissionDenied, "%v", err)
+		return nil, s.refusePeer(info.FullMethod, cfg, err)
 	}
+}
+
+// refusePeer is the PermissionDenied an unnamed certificate gets.
+//
+// A refused health check also says which node is refusing. The caller is a
+// cluster whose config lists this address, and the refusal alone does not tell
+// it whether its member has dropped it or whether the machine was reset and is
+// now somebody else -- and only the second may be passed over in an election.
+// See strangerAt. The id is not a secret: it opens nothing, and a permissive
+// cluster already sends it in clear.
+func (s *Server) refusePeer(method string, cfg *config.Config, reason error) error {
+	refusal := status.New(codes.PermissionDenied, reason.Error())
+	if method == rpc.Server_HealthCheck_FullMethodName {
+		if named, err := refusal.WithDetails(&rpc.HealthCheckResponse{NodeId: cfg.Pulse.LocalNode}); err == nil {
+			refusal = named
+		}
+	}
+	return refusal.Err()
 }
 
 // peerCertificates returns the certificates the caller presented, or nil when the

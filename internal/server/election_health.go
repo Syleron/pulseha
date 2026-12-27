@@ -14,6 +14,11 @@ import (
 	"github.com/syleron/pulseha/rpc"
 )
 
+// incumbentDialTimeout bounds the connection to a member that may be down, when a
+// voter checks it and when a stranger is looked for at its address. A member's
+// machine is on the local network, and a dead one that drops packets costs all of it.
+const incumbentDialTimeout = 300 * time.Millisecond
+
 // checkElectionIncumbents uses this voter's direct observations, not the
 // proposer's gossiped view. All checks share a bounded budget within the accept
 // phase. A listening peer whose role cannot be established blocks the vote.
@@ -78,7 +83,7 @@ func (s *Server) checkElectionPeer(ctx context.Context, cfg *config.Config, id s
 	grace := time.Duration(cfg.Pulse.FailOverLimit) * time.Millisecond
 	// A bounded TCP probe distinguishes an unreachable peer from a listening but
 	// wedged daemon. The latter must never be treated as a released incumbent.
-	dialer := net.Dialer{Timeout: 300 * time.Millisecond}
+	dialer := net.Dialer{Timeout: incumbentDialTimeout}
 	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(utils.SanitizeIPv6(node.IP), node.Port))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -99,10 +104,21 @@ func (s *Server) checkElectionPeer(ctx context.Context, cfg *config.Config, id s
 	if err != nil {
 		return err
 	}
+	unnamed := noteUnnamedCertificate(creds)
 	if err := c.Connect(node.IP, node.Port, creds); err != nil {
 		return err
 	}
 	reply, err := c.Server().HealthCheck(ctx, &rpc.HealthCheckRequest{NodeId: cfg.Pulse.LocalNode, ClusterToken: cfg.Pulse.ClusterToken})
+	if why := s.strangerAt(cfg, id, reply, err, unnamed); why != nil {
+		// The member is not there: treated as the refused connection above is.
+		// Whether its addresses are still up on that machine is asked by the
+		// promoting node, which is the one about to claim them.
+		if m.RecentlyReportedActive(time.Now(), grace) {
+			return fmt.Errorf("member %s recently reported Active", id)
+		}
+		s.logger.Warn("Not counting a node from another cluster as an incumbent", "member", id, "reason", why)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("cannot confirm reachable member %s's role: %w", id, err)
 	}

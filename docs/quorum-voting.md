@@ -21,12 +21,33 @@ phase and honor caller cancellation. A peer that answers TCP must provide an
 identified, matching-cluster Passive or Maintenance health reply; Active,
 Unknown, legacy replies and a wedged RPC refuse the vote. Failed TCP probes do
 not erase direct Active evidence retained for the configured failover grace.
+
+The exception is a machine that was reset, or whose address was reused, and now
+runs another cluster at a member's address. It counts as a failed probe once it is
+shown not to be the member: it refuses as a different node id in a different
+cluster, or holds a certificate no member has. A mismatch alone is not enough,
+because a member that missed a token rotation refuses the same way. The promoting
+node then has the node being promoted ask its own segment (ARP, or neighbour
+discovery for IPv6) whether any host still answers for the floating IPs, and does not
+promote if one does, unless forced. Whatever that node could not check, or all of it
+if it does not answer in time or is on an older build, the promoting node asks about
+from its own interfaces.
+The same is asked before taking over from a live Active that does not carry all of
+those floating IPs, about the ones it does not carry. An election prefers a node that
+carries floating IPs over one that carries none.
+A two-node cluster whose peer has a new certificate promotes without asking. An
+address that cannot be asked about does not hold the promotion and is logged.
 These are local observations, independent of the proposer's gossip.
 
 An IP-redistribution proposal carries
 the JSON list of addresses in `subject`, rather than just their count. A peer
 refuses unknown addresses or addresses still claimed by a member not beyond its
-failure grace period. Generic configuration-change descriptions are not enough
+failure grace period. Before an agreed redistribution is carried out, the coordinator
+has each receiving node ask its segment about the addresses it is to get, if a machine
+that was reset answers at a failed member's address. What a receiving node cannot
+check, the coordinator asks about from its own interfaces. Addresses still answered for
+are left out and asked about again on the next pass; one nobody could check is placed,
+with a warning. The two-node exception above applies here too. Generic configuration-change descriptions are not enough
 to authorize a change, so that proposal type is refused by this new RPC.
 
 Required TLS binds the request's initiator and response's voter to their
@@ -59,7 +80,15 @@ Promises, acceptances and the proposer counter are stored in a node-specific
 use a same-directory temporary file, file sync, atomic rename and directory sync;
 the file is owner-readable/writable only. Corrupt/unwritable state disables voting
 rather than granting without durable state. Preserve this file on restart and
-restore it with the node's identity. Credential rotation does not reset it. The
+restore it with the node's identity. Credential rotation does not reset it. A node
+that leaves and joins again under a new id uses that id's own file without a
+restart; the old id's file is kept and applies again if that id returns. The new
+id does not vote in any epoch the machine voted in under an earlier id in the same
+cluster, so one machine cannot be counted twice. A join is refused if an earlier id's
+file cannot be read. If the join cannot record the last epoch voted in, the node does
+not vote until it restarts or joins again, when that epoch is worked out from the
+earlier files. An earlier file that becomes unreadable once a join has started is then
+logged and ignored, so its votes no longer count against the new id after a restart. The
 last voting epoch supplies a restart floor so reboot does not reuse an older
 slot. This is not durable storage for all configuration or applied cluster state.
 

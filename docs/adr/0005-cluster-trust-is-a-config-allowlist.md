@@ -6,6 +6,9 @@ A peer is trusted because the config names it, not because something signed it. 
 cluster means having your certificate added to that set; being removed from a cluster means
 having it dropped.
 
+**Amended by ADR-0007 (END-3614):** new clusters start on `required`, the switch to `required`
+rotates the cluster token, and a node certificate is never renewed for a date or a name.
+
 **Status: accepted, built, and verified live. Steps 1, 2 and 3a landed first (#255, #256, #257).
 Steps 3b and 4 — the listener credentials, the client's trust-set check, the token's pinned
 fingerprint and the cluster-scoped flip to `required` — were verified on the MC-LB-3 pair on
@@ -234,7 +237,8 @@ plane, added to smooth a transition that happens once.
   rather than the bug.
 - **Certificate rotation is a config update**, with the same propagation guarantees and the same
   failure modes as any other. It is not solved by this document, and a 10-year self-signed
-  certificate defers rather than answers it.
+  certificate defers rather than answers it. *Superseded by ADR-0007:* a node's identity is its
+  key pair, and it is not rotated on a schedule at all.
 - **Verification needs two nodes.** Every defect in `#104`-`#110` that mattered was caught
   against a real daemon, and three of them were invisible to the test suite. A handshake, a
   join carrying a pinned fingerprint, and a `permissive`→`required` flip on a live cluster

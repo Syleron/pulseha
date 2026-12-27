@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -142,11 +143,21 @@ type Server struct {
 	// Optional seam for the shutdown release in Stop; nil is network.BringIPdown.
 	releaseIP func(iface, ip string) error
 
+	// Optional seams for AddIPToGroup's local bring-up and its announcement; nil
+	// are bringUpAddedIPLocally and network.SendGARPBatch.
+	placeAddedIP func(iface, ip string) (placed bool, warning string)
+	announceIPs  func(iface string, ips []string) (skipped []string, err error)
+
+	// Optional seam for the duplicate address probe, used by AddIPToGroup and by
+	// a promotion past a stranger; nil is network.AddressHeldElsewhere.
+	probeAddedIP func(iface, ip string) (holder string, held bool, err error)
+
 	// Test hook run after a promotion's address transfer, before its final
 	// broadcast; nil in the daemon.
 	afterPromotionTransfer func()
 
 	voteMu         pulselock.Mutex
+	voteStateID    string // identity the three fields below belong to
 	voteState      *persistentVotes
 	voteStatePath  string
 	voteStateErr   error
@@ -184,6 +195,11 @@ type Server struct {
 	// peerBringUpQueue for why it is built lazily.
 	peerBringUpMu pulselock.Mutex
 	peerBringUp   *peerBringUpBatcher
+
+	// addedIPAnnounce sends AddIPToGroup's local announcements one batch at a
+	// time (GitHub #289). Lazily built for the same reason as peerBringUp.
+	addedIPAnnounceMu pulselock.Mutex
+	addedIPAnnounce   *addedIPAnnouncer
 
 	// vipReconcile coalesces the post-load VIP reconcile, which loadInitialMembers
 	// schedules on every full ConfigSync (defect #65). Lazily built for the same
@@ -632,7 +648,7 @@ func (s *Server) Start() error {
 	// (docs/TEST-PLAN.md defect #83). startHealthChecker now owns both, and every path that
 	// creates or joins a cluster already calls it.
 	if s.config.ClusterCheck() {
-		s.startHealthChecker()
+		s.startHealthChecker(s.config)
 	} else {
 		s.logger.Debug("No cluster configured; waiting for explicit resync after join")
 	}
@@ -765,7 +781,10 @@ func listenTCPReuseAddr(ctx context.Context, address string) (net.Listener, erro
 }
 
 // startHealthChecker starts the health checker with the configured interval
-func (s *Server) startHealthChecker() {
+//
+// The config is passed in because one caller, Start, holds the server lock and the
+// others do not, and a Reconfigure in the background can replace s.config.
+func (s *Server) startHealthChecker(cfg *config.Config) {
 	s.logger.Debug("Starting health checker...")
 	if s.healthCheck == nil {
 		s.logger.Error("Health checker is nil, cannot start")
@@ -780,8 +799,8 @@ func (s *Server) startHealthChecker() {
 
 	// Get interval from config or use default
 	interval := 5 * time.Second
-	if s.config.Pulse.HealthCheckInterval > 0 {
-		interval = time.Duration(s.config.Pulse.HealthCheckInterval) * time.Millisecond
+	if cfg.Pulse.HealthCheckInterval > 0 {
+		interval = time.Duration(cfg.Pulse.HealthCheckInterval) * time.Millisecond
 		s.logger.Infof("Using configured health check interval: %v", interval)
 	} else {
 		s.logger.Infof("Using default health check interval: %v", interval)
@@ -951,51 +970,14 @@ func (s *Server) loadInitialMembers(cfg *config.Config) error {
 	s.logger.Debug("Nodes section found in config")
 
 	// Deduplicate nodes by hostname and IP:Port to avoid duplicate members lingering after joins
-	{
-		localID, _ := cfg.GetLocalNodeUUID()
-		seenByHost := make(map[string]string)
-		seenByEP := make(map[string]string)
-		var toDelete []string
-		for id, n := range cfg.Nodes {
-			if n == nil {
-				continue
-			}
-			// Prefer non-placeholder IDs over placeholder 'peer'
-			isPlaceholder := id == "peer" || id == "" || id == n.Hostname
-			ep := fmt.Sprintf("%s:%s", utils.FormatIPv6(n.IP), n.Port)
-			if prev, ok := seenByHost[n.Hostname]; ok && prev != id {
-				// Decide which to delete: drop placeholder or non-local duplicate
-				if isPlaceholder || id != localID {
-					toDelete = append(toDelete, id)
-					s.logger.Warn("Removing duplicate node by hostname", "hostname", n.Hostname, "duplicate_id", id, "kept_id", prev)
-				} else {
-					toDelete = append(toDelete, prev)
-					s.logger.Warn("Removing duplicate node by hostname", "hostname", n.Hostname, "duplicate_id", prev, "kept_id", id)
-					seenByHost[n.Hostname] = id
-				}
-			} else {
-				seenByHost[n.Hostname] = id
-			}
-			if prev, ok := seenByEP[ep]; ok && prev != id {
-				if isPlaceholder || id != localID {
-					toDelete = append(toDelete, id)
-					s.logger.Warn("Removing duplicate node by endpoint", "endpoint", ep, "duplicate_id", id, "kept_id", prev)
-				} else {
-					toDelete = append(toDelete, prev)
-					s.logger.Warn("Removing duplicate node by endpoint", "endpoint", ep, "duplicate_id", prev, "kept_id", id)
-					seenByEP[ep] = id
-				}
-			} else {
-				seenByEP[ep] = id
-			}
+	localID, _ := cfg.GetLocalNodeUUID()
+	if duplicates := duplicateNodes(cfg.Nodes, localID); len(duplicates) > 0 {
+		for _, id := range duplicates {
+			s.logger.Warn("Removing duplicate node", "duplicate_id", id, "hostname", cfg.Nodes[id].Hostname)
+			delete(cfg.Nodes, id)
+			s.memberList.ForgetMember(id)
 		}
-		if len(toDelete) > 0 {
-			for _, id := range toDelete {
-				delete(cfg.Nodes, id)
-				_ = s.memberList.RemoveMember(id)
-			}
-			_ = cfg.Save()
-		}
+		_ = cfg.Save()
 	}
 
 	nodeCount := len(cfg.Nodes)
@@ -1361,7 +1343,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 				s.logger.Warn("Join detected duplicate node entry; replacing existing entry", "existing_id", existingID, "hostname", existing.Hostname, "ip", existing.IP, "port", existing.Port, "new_id", nodeID)
 				delete(s.config.Nodes, existingID)
 				// Also remove from member list to avoid stale member
-				_ = s.memberList.RemoveMember(existingID)
+				s.memberList.ForgetMember(existingID)
 			}
 		}
 	}
@@ -1400,7 +1382,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 
 	// Post-join: ensure health checker is running and member list is initialized promptly (async)
 	go func() {
-		s.startHealthChecker()
+		s.startHealthChecker(s.currentConfig())
 		if err := s.loadInitialMembers(s.currentConfig()); err != nil {
 			s.logger.Warn("Join receiver failed to load members immediately", "error", err)
 		}
@@ -1799,6 +1781,16 @@ func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveRe
 		}, nil
 	}
 
+	if !req.Force {
+		if why := s.whyNotRemove(ctx, member.ID); why != nil {
+			s.logger.Warn("Refusing to remove a node", "node_id", member.ID, "error", why)
+			return &rpc.LeaveResponse{
+				Success: false,
+				Message: fmt.Sprintf("not removed: %v. To remove the node anyway, use --force", why),
+			}, nil
+		}
+	}
+
 	// Remote node removal - use CoordinateRemoval for cluster-wide consistency
 	s.logger.Info("Removing remote node via coordinated removal", "node_id", member.ID, "hostname", member.Hostname)
 
@@ -1968,32 +1960,34 @@ var errIncumbentIsActive = errors.New("incumbent is reachable and reports itself
 // before MakePassive. The health checker's deep check uses the same 2s.
 const peerRoleProbeTimeout = 2 * time.Second
 
-// peerReportsActive asks nodeID for its role with the health-check RPC and
-// reports whether it answered, as itself and in this cluster, that it is
-// Active. Anything less — an error, a rejection, a foreign token, an
-// unidentified reply from an older binary — is not an answer, and the caller
-// carries on exactly as it did before it asked.
-func (s *Server) peerReportsActive(ctx context.Context, c *client.Client, nodeID string) bool {
-	localID, err := s.config.GetLocalNodeUUID()
+// askPeerHealth asks the peer who and what it is with the health-check RPC.
+func (s *Server) askPeerHealth(ctx context.Context, c *client.Client, cfg *config.Config) (*rpc.HealthCheckResponse, error) {
+	localID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
-		return false
+		return nil, err
 	}
-	token := s.config.Pulse.ClusterToken
-
 	hcCtx, cancel := context.WithTimeout(ctx, peerRoleProbeTimeout)
 	defer cancel()
-	resp, err := c.Server().HealthCheck(hcCtx, &rpc.HealthCheckRequest{NodeId: localID, ClusterToken: token})
+	return c.Server().HealthCheck(hcCtx, &rpc.HealthCheckRequest{NodeId: localID, ClusterToken: cfg.Pulse.ClusterToken})
+}
+
+// peerReportsActive reports whether nodeID answered askPeerHealth, as itself
+// and in this cluster, that it is Active. Anything less — an error, a
+// rejection, a foreign token, an unidentified reply from an older binary — is
+// not an answer, and the caller carries on exactly as it did before it asked.
+func peerReportsActive(cfg *config.Config, nodeID string, resp *rpc.HealthCheckResponse, err error) bool {
 	if err != nil || resp == nil || !resp.Success || resp.NodeId != nodeID {
 		return false
 	}
-	if token != "" && resp.ClusterToken != "" && resp.ClusterToken != token {
+	if token := cfg.Pulse.ClusterToken; token != "" && resp.ClusterToken != "" && resp.ClusterToken != token {
 		return false
 	}
 	return resp.Status == rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE
 }
 
-func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (released bool, provablyDown bool, err error) {
-	node := s.config.Nodes[nodeID]
+func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID, targetID string) (released bool, provablyDown bool, err error) {
+	cfg := s.currentConfig()
+	node := cfg.Nodes[nodeID]
 	if node == nil {
 		return false, false, fmt.Errorf("no configuration for node %s", nodeID)
 	}
@@ -2005,7 +1999,8 @@ func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (rel
 	}
 	defer remoteClient.Close()
 
-	if err := s.dialPeer(remoteClient, node.IP, node.Port); err != nil {
+	unnamed, err := s.dialPeerNotingStranger(remoteClient, node.IP, node.Port)
+	if err != nil {
 		// Only a malformed target reaches here — grpc.NewClient does not dial — so this is a
 		// local fault, not evidence about the peer.
 		return false, false, fmt.Errorf("failed to create connection to %s: %w", nodeID, err)
@@ -2052,8 +2047,29 @@ func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID string) (rel
 	// first cycles after this daemon starts. For the second, MakePassive was not a confirmation
 	// but a demotion: a node one second into a restart told the healthy Active to drop all 118
 	// addresses, and it did. A peer that answers and says it is Active is the Active.
-	if s.peerReportsActive(ctx, remoteClient, nodeID) {
+	health, healthErr := s.askPeerHealth(ctx, remoteClient, cfg)
+	if peerReportsActive(cfg, nodeID, health, healthErr) {
 		return false, false, fmt.Errorf("%s: %w", nodeID, errIncumbentIsActive)
+	}
+
+	// The machine at this address was reset and belongs to another cluster now. It has nothing
+	// to release on the member's behalf and would decline, or refuse the call, for as long as it
+	// ran -- which read as "alive and still owning its IPs" and blocked every promotion. The
+	// member is unreachable, so this is decided like any other unreachable member, except that
+	// the machine is up and might still be carrying the addresses it had before the reset.
+	//
+	// Except a two-node cluster whose peer fails the handshake. That already promoted, on the
+	// Unavailable below, and asking the segment first could only take that away: a cloud network
+	// or a router running proxy ARP answers for every address (ADR-0002).
+	why := s.strangerAt(cfg, nodeID, health, healthErr, unnamed)
+	if why != nil && status.Code(healthErr) == codes.Unavailable && len(votingMembers(cfg)) < 3 {
+		return false, true, why
+	}
+	if why != nil {
+		if held := s.addressHeldAgainst(ctx, cfg, targetID); held != nil {
+			return false, false, fmt.Errorf("%w, and %w", why, held)
+		}
+		return false, true, why
 	}
 
 	resp, err := remoteClient.Server().MakePassive(ctx, &rpc.MakePassiveRequest{NodeId: nodeID})
@@ -2271,6 +2287,20 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 		endHandoff := s.beginHandoff(targetNodeID)
 		defer endHandoff()
 
+		// Asked before anything is demoted, so that refusing leaves everything as it was.
+		heldCtx, cancelHeld := context.WithTimeout(context.Background(), s.demotionTimeout())
+		held := s.addressHeldPastActive(heldCtx, s.currentConfig(), prevActiveID, targetNodeID)
+		cancelHeld()
+		if held != nil && !forceDemote {
+			s.logger.Error("PROMOTE_ASYNC: Aborting promotion - another host answers for a floating IP the current active does not carry",
+				"current_active", prevActiveID, "target", targetNodeID, "error", held)
+			return
+		}
+		if held != nil {
+			s.logger.Warn("PROMOTE_ASYNC: Forced promotion although another host answers for a floating IP; both may now hold it",
+				"current_active", prevActiveID, "target", targetNodeID, "error", held)
+		}
+
 		demoteResp, demoteErr := s.MakePassive(context.Background(), &rpc.MakePassiveRequest{NodeId: prevActiveID, HandoffTo: targetNodeID})
 		if demoteErr == nil && (demoteResp == nil || !demoteResp.Success) {
 			demoteErr = fmt.Errorf("demotion not confirmed: %v", demoteResp)
@@ -2330,7 +2360,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			}
 
 			mpCtx, mpCancel := context.WithTimeout(context.Background(), s.demotionTimeout())
-			released, provablyDown, err := s.confirmPeerReleasedIPs(mpCtx, id)
+			released, provablyDown, err := s.confirmPeerReleasedIPs(mpCtx, id, targetNodeID)
 			mpCancel()
 			if released {
 				s.logger.Info("PROMOTE_ASYNC: Confirmed unreachable node released its floating IPs", "node_id", id)
@@ -2369,6 +2399,28 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				provablyDown = false
 			}
 
+			// A forced promotion goes on. The operator has asked for this node whatever is in the
+			// way, the machine answering is not a member anyone can demote, and an incumbent may
+			// already have been demoted above: stopping here would leave the group with no Active
+			// at all, and say so only in this log.
+			//
+			// Otherwise stop, and silently, unlike the abort below. Whoever answers for the address
+			// may be this cluster's own new Active: the probe takes about a second and elections
+			// run every second, so another promotion can land while this one is asking. Restoring
+			// the states from before that and broadcasting them demoted the node that had just been
+			// promoted. An unforced promotion has demoted nobody on this path, so there is nothing
+			// to undo.
+			if errors.Is(err, errFloatingIPAnswered) {
+				if !forceDemote {
+					s.logger.Error("PROMOTE_ASYNC: Aborting promotion - another host answers for a floating IP",
+						"unconfirmed_node", id, "target", targetNodeID, "error", err)
+					return
+				}
+				s.logger.Warn("PROMOTE_ASYNC: Forced promotion although another host answers for a floating IP; both may now hold it",
+					"unconfirmed_node", id, "target", targetNodeID, "error", err)
+				provablyDown = true
+			}
+
 			// A transport failure is evidence of unreachability only. A reachable
 			// but wedged peer blocks takeover even when a majority is available.
 			stillAlive := !provablyDown
@@ -2401,6 +2453,18 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				"error", err)
 			if mm := s.memberList.GetMemberByID(id); mm != nil {
 				mm.MarkUnreachable()
+			}
+		}
+
+		// Confirming takes seconds, and this promotion was decided on there being no Active. If
+		// one has appeared since, the election it came from is over.
+		if !forceDemote {
+			for id, m := range s.memberList.MembersSnapshot() {
+				if m.GetStatus() == membership.StatusActive {
+					s.logger.Info("PROMOTE_ASYNC: Standing down - a member became Active while this promotion was being confirmed",
+						"active_node", id, "target", targetNodeID)
+					return
+				}
 			}
 		}
 	}
@@ -2684,6 +2748,18 @@ func (s *Server) HealthCheck(ctx context.Context, req *rpc.HealthCheckRequest) (
 	cfg := s.currentConfig()
 	localToken := cfg.Pulse.ClusterToken
 
+	// A peer still on the token this node has just replaced is a member that
+	// has not yet received the rotation (END-3614). Answered as one, and with
+	// the token it sent rather than the new one: its own check compares the
+	// echo against what it holds, so echoing the new token would read to it as
+	// a different cluster -- and it would hand the new token to a holder of the
+	// old, which is what the rotation exists to stop.
+	if req.ClusterToken != "" && !tokensEqual(req.ClusterToken, localToken) &&
+		s.memberList != nil && s.memberList.IsRetiredClusterToken(req.ClusterToken, time.Now()) {
+		s.logger.Debug("HealthCheck from a peer still on the replaced cluster token", "node", req.NodeId)
+		localToken = req.ClusterToken
+	}
+
 	// Validate cluster membership token when provided
 	if req.ClusterToken != "" && !tokensEqual(req.ClusterToken, localToken) {
 		// Warn level, and a real mismatch repeats every health-check tick, so this
@@ -2699,6 +2775,10 @@ func (s *Server) HealthCheck(ctx context.Context, req *rpc.HealthCheckRequest) (
 			Success:      false,
 			Message:      "cluster token mismatch",
 			ClusterToken: localToken,
+			// Who is refusing, so that the caller can tell a member it has
+			// fallen out of step with from a machine that was reset into a
+			// cluster of its own. See strangerAt.
+			NodeId: cfg.Pulse.LocalNode,
 		}, nil
 	}
 
@@ -3090,7 +3170,7 @@ func (s *Server) Reconfigure() error {
 	}
 
 	// Ensure health checker is running after reconfigure
-	s.startHealthChecker()
+	s.startHealthChecker(newConfig)
 
 	s.logger.Info("Server reconfiguration completed successfully")
 	return nil
@@ -3382,6 +3462,15 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	if err := s.awaitConfigCurrent(ctx); err != nil {
 		return &rpc.SetModeResponse{Success: false, Message: err.Error()}, nil
 	}
+	// Before the lock, because it asks other nodes.
+	var checkedNode *membership.Member
+	if req.Mode == "active-passive" && s.currentConfig().Pulse.Mode == "active-active" {
+		var why error
+		if checkedNode, why = s.whyNotConsolidate(ctx); why != nil {
+			s.logger.Warn("Refusing to switch to active-passive", "error", why)
+			return &rpc.SetModeResponse{Success: false, Message: fmt.Sprintf("mode not changed: %v", why)}, nil
+		}
+	}
 	s.Lock()
 	defer s.Unlock()
 
@@ -3405,6 +3494,19 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 			Success: true,
 			Message: fmt.Sprintf("cluster is already in %s mode", req.Mode),
 		}, nil
+	}
+
+	// Chosen again under the lock, because the check took time (ADR-0004). Only the node
+	// it asked about may be given the group.
+	var activeNode *membership.Member
+	if req.Mode == "active-passive" {
+		activeNode = membership.ConsolidationTarget(s.memberList.CandidatesSnapshot(), s.leaderID)
+		if activeNode != checkedNode {
+			return &rpc.SetModeResponse{
+				Success: false,
+				Message: "mode not changed: the cluster changed while it was being checked; try again",
+			}, nil
+		}
 	}
 
 	// IP releases owed by nodes demoted below, run after s.Unlock().
@@ -3443,15 +3545,10 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	// bringing it up on the destination.
 	if req.Mode == "active-active" {
 		if !s.seedActiveActiveAssignments() {
-			s.logger.Warn("No active node found on switch to active-active; redistributing the whole group")
-			var allIPs []string
-			for _, ips := range s.config.Groups {
-				allIPs = append(allIPs, ips...)
-			}
-			if err := s.memberList.RedistributeIPs(allIPs); err != nil {
-				s.logger.Error("Failed to redistribute IPs", "error", err)
-				// Continue anyway as the mode change is already saved
-			}
+			// The coordinator's next pass finds the whole group orphaned and places it.
+			// Not placed here: that pass first asks whether a machine that was reset
+			// still holds any of it, and this would be doing it under s.Lock().
+			s.logger.Warn("No active node found on switch to active-active; leaving the group for the coordinator to place")
 		}
 	}
 
@@ -3463,7 +3560,6 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	// from here, the node handling the request, so it happens exactly once
 	// rather than once per node reacting to the mode change.
 	if req.Mode == "active-passive" {
-		activeNode := membership.ConsolidationTarget(s.memberList.CandidatesSnapshot(), s.leaderID)
 		if activeNode == nil {
 			s.logger.Warn("No eligible node found to become active during mode switch")
 		} else {
@@ -3630,7 +3726,8 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 
 // seedActiveActiveAssignments records the Active node as the owner of every
 // group IP it can host, and clears the rest. It reports whether an Active node
-// was found; if not, nothing holds the group and the caller must place it.
+// was found; if not, no member holds the group, and it is left for the coordinator to
+// place.
 //
 // Callers must hold s.Lock() or s.RLock(): this reads the config maps through
 // groupIPsForNode, whose contract requires it. It takes no server lock of its own
@@ -3824,6 +3921,17 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 	if err := s.awaitConfigCurrent(ctx); err != nil {
 		return &rpc.AddIPToGroupResponse{Success: false, Message: err.Error()}, nil
 	}
+	// When the caller asks, refuse an address another host already answers for,
+	// before anything is committed and before the lock: the probe waits on the
+	// wire for about a second. See addedIPHeldElsewhere.
+	probeWarning := ""
+	if req.GetVerifyUnused() {
+		var refusal string
+		refusal, probeWarning = s.addedIPHeldElsewhere(req.GroupName, req.Ip)
+		if refusal != "" {
+			return &rpc.AddIPToGroupResponse{Success: false, Message: refusal}, nil
+		}
+	}
 	s.Lock()
 	defer s.Unlock()
 
@@ -3842,6 +3950,9 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 	// Validate IP address and ensure it has a subnet mask
 	ipToUse := req.Ip
 	var warnings []string
+	if probeWarning != "" {
+		warnings = append(warnings, probeWarning)
+	}
 
 	// A floating IP has exactly one owner in either mode, so the bring-up below
 	// goes to exactly one node. In active-passive that is the Active node. In
@@ -3950,9 +4061,12 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 	// Broadcast updated config to peers
 	s.markConfigDirty()
 
-	// Bring the address up locally now — a netlink add with no announcement, so
-	// it is cheap — and collect the peers for the asynchronous fan-out below.
+	// Bring the address up locally now and collect the peers for the
+	// asynchronous fan-out below. The local add is a netlink call. Its
+	// announcement is queued and sent from another goroutine, which never
+	// takes s.Lock() (see addedIPAnnouncer).
 	localBroughtUp := false
+	var announceOn []string
 	var peerTargets []peerBringUpTarget
 	for nodeID, node := range s.config.Nodes {
 		for iface, groups := range node.IPGroups {
@@ -3980,48 +4094,57 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 				}
 
 				// This is the local node, bring up the IP locally
-				s.logger.Infof("Bringing up IP %s on interface %s", ipToUse, iface)
-
-				// Check if interface exists
-				exists, _ := network.InterfaceExist(iface)
-				if !exists {
-					warnings = append(warnings, fmt.Sprintf("Interface %s does not exist on local node", iface))
-					continue
+				place := s.placeAddedIP
+				if place == nil {
+					place = s.bringUpAddedIPLocally
 				}
-
-				// Unconditionally add the IP to the expected IPs for the local monitor
-				s.ipMonitor.AddExpectedIPs(iface, []string{ipToUse})
-
-				// Check if IP is already present; treat as success if on target iface
-				ipObj, _ := utils.GetCIDR(ipToUse)
-				if ipObj != nil {
-					exists, existingIface, err := network.CheckIfIPExists(ipObj.String())
-					if err != nil {
-						warnings = append(warnings, fmt.Sprintf("Failed to check if IP exists: %v", err))
-						continue
-					}
-					if exists {
-						if existingIface == iface {
-							// Already configured on desired iface; mark success and update expected IPs
-							localBroughtUp = true
-							s.logger.Infof("IP %s already present on interface %s; treating as success", ipToUse, iface)
-							continue
-						}
-						// Present on a different iface; try to bring it down there first
-						if derr := network.BringIPdown(existingIface, ipToUse); derr != nil {
-							warnings = append(warnings, fmt.Sprintf("Failed to remove existing IP %s from interface %s: %v", ipToUse, existingIface, derr))
-							continue
-						}
-					}
+				placed, warning := place(iface, ipToUse)
+				if warning != "" {
+					// Logged as well as returned: the caller may not keep the
+					// warning, and the line below still says the add succeeded.
+					// The IP monitor already expects the address (unless the
+					// interface is missing), so its ENFORCE pass retries it.
+					s.logger.Warn("AddIPToGroup: local bring-up failed",
+						"iface", iface, "ip", ipToUse, "reason", warning)
+					warnings = append(warnings, warning)
 				}
-
-				if err := network.BringIPup(iface, ipToUse); err != nil {
-					warnings = append(warnings, fmt.Sprintf("Failed to bring up IP %s on interface %s: %v", ipToUse, iface, err))
-					continue
+				if placed {
+					localBroughtUp = true
+					announceOn = append(announceOn, iface)
 				}
-				localBroughtUp = true
-				s.logger.Infof("Successfully brought up IP %s on interface %s", ipToUse, iface)
 			}
+		}
+	}
+
+	// Announce the address wherever it came up here (GitHub #289). Every path
+	// that moves an address onto a node announces it, and this one has to as
+	// well. An address added here may have been announced from another node's
+	// MAC not long ago, for example after a failover onto a peer that has since
+	// released it. Without an announcement, neighbours keep sending it there
+	// until their ARP entries age out, and the address is up here and
+	// unreachable. restoreIP in the IP monitor is the one silent placement left,
+	// and it puts an address back on the node that already held it.
+	//
+	// docs/TEST-PLAN.md #33 had left this path silent on purpose, for two
+	// reasons. A brand-new address has no stale ARP entry to correct: #289 shows
+	// that an address new to this group can still have one. And #39's ~30ms
+	// per add depends on the add not announcing: the announcement is queued and
+	// sent from another goroutine, so the request does not wait on it.
+	//
+	// That goroutine never takes s.Lock(). One arping takes about four seconds
+	// (capped at ten by network.garpTimeout), and holding the server lock that
+	// long would stall every other RPC. SendGARPBatch re-reads the kernel before
+	// each announcement and skips an address this node no longer holds, so a
+	// release in the meantime normally means no announcement. It does not stop
+	// an arping that has already started.
+	//
+	// "Already present" counts as placed and is announced too. Nothing records
+	// whether whoever placed it announced it, and an extra announcement costs
+	// one ARP burst.
+	if len(announceOn) > 0 {
+		announcer := s.addedIPAnnounceQueue()
+		for _, iface := range announceOn {
+			announcer.Add(iface, ipToUse)
 		}
 	}
 
@@ -4068,6 +4191,84 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 		Message:  fmt.Sprintf("successfully added IP %s to group %s", ipToUse, req.GroupName),
 		Warnings: warnings,
 	}, nil
+}
+
+// bringUpAddedIPLocally places a newly added group address on iface on this
+// node. It reports whether the address is now held there (including when it
+// already was) and gives a warning for the caller when it could not be placed.
+//
+// Once the interface exists, the address is added to the IP monitor's expected
+// set before placement, and that is not undone when placement fails. The
+// monitor's ENFORCE pass therefore retries a failed placement. It does not
+// announce the address: AddIPToGroup queues that on addedIPAnnouncer.
+func (s *Server) bringUpAddedIPLocally(iface, ip string) (placed bool, warning string) {
+	s.logger.Infof("Bringing up IP %s on interface %s", ip, iface)
+
+	if exists, _ := network.InterfaceExist(iface); !exists {
+		return false, fmt.Sprintf("Interface %s does not exist on local node", iface)
+	}
+
+	// Unconditionally add the IP to the expected IPs for the local monitor
+	s.ipMonitor.AddExpectedIPs(iface, []string{ip})
+
+	// Check if IP is already present; treat as success if on target iface
+	if ipObj, _ := utils.GetCIDR(ip); ipObj != nil {
+		exists, existingIface, err := network.CheckIfIPExists(ipObj.String())
+		if err != nil {
+			return false, fmt.Sprintf("Failed to check if IP exists: %v", err)
+		}
+		if exists {
+			if existingIface == iface {
+				s.logger.Infof("IP %s already present on interface %s; treating as success", ip, iface)
+				return true, ""
+			}
+			// Present on a different iface; try to bring it down there first
+			if derr := network.BringIPdown(existingIface, ip); derr != nil {
+				return false, fmt.Sprintf("Failed to remove existing IP %s from interface %s: %v", ip, existingIface, derr)
+			}
+		}
+	}
+
+	if err := network.BringIPup(iface, ip); err != nil {
+		return false, fmt.Sprintf("Failed to bring up IP %s on interface %s: %v", ip, iface, err)
+	}
+	s.logger.Infof("Successfully brought up IP %s on interface %s", ip, iface)
+	return true, ""
+}
+
+// addedIPAnnounceQueue returns the announcer, creating it on first use. Lazily,
+// for the reason peerBringUpQueue gives.
+func (s *Server) addedIPAnnounceQueue() *addedIPAnnouncer {
+	s.addedIPAnnounceMu.Lock()
+	defer s.addedIPAnnounceMu.Unlock()
+	if s.addedIPAnnounce == nil {
+		s.addedIPAnnounce = newAddedIPAnnouncer(s.announceAddedIPs)
+	}
+	return s.addedIPAnnounce
+}
+
+// announceAddedIPs sends a gratuitous ARP (or unsolicited NA) for addresses
+// AddIPToGroup has placed on iface (GitHub #289). It is addedIPAnnouncer's send
+// hook. Announcing is advisory, as it is on every other path that announces.
+// The addresses are already up, so a failure is logged and does not undo the
+// add.
+func (s *Server) announceAddedIPs(iface string, ips []string) {
+	announce := s.announceIPs
+	if announce == nil {
+		announce = network.SendGARPBatch
+	}
+	skipped, err := announce(iface, ips)
+	if err != nil {
+		s.logger.Warn("AddIPToGroup: failed to announce added IPs",
+			"iface", iface, "count", len(ips), "error", err)
+	}
+	if len(skipped) > 0 {
+		// Logged here rather than in packages/network, whose logger never has its
+		// level set, so a Debug line there could not reach the journal
+		// (docs/TEST-PLAN.md #61's lesson).
+		s.logger.Debug("AddIPToGroup: skipped announcing addresses this node no longer holds",
+			"iface", iface, "count", len(skipped), "of", len(ips))
+	}
 }
 
 // peerBringUpQueue returns the batcher, creating it on first use.
@@ -5271,14 +5472,14 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	}
 
 	// Generate certificates for mTLS
-	if os.Getenv("PULSEHA_TEST") != "true" {
+	testMode := os.Getenv("PULSEHA_TEST") == "true"
+	if !testMode {
 		// Ensure, not generate, for the reason given at the other call site (#111):
 		// a certificate that is replaced on every start cannot be an identity.
 		generated, reason, err := security.EnsureCertificates(hostname)
 		switch {
 		case err != nil:
 			s.logger.Warn("Failed to generate certificates", "error", err, "reason", reason)
-			// Continue without TLS for now
 		case generated:
 			s.logger.Warn("Generated new TLS certificates for this node", "reason", reason)
 		default:
@@ -5286,6 +5487,41 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 		}
 	} else {
 		s.logger.Debug("PULSEHA_TEST=true: skipping certificate generation in CreateCluster")
+	}
+
+	// A new cluster starts on tls_mode=required (END-3614, ADR-0007), so it never
+	// spends a moment in plaintext.
+	//
+	// A cluster of one meets tlsPreconditionsMet the moment its only node has a
+	// certificate in the config, so there is no migration to stage: the node's
+	// certificate goes into its entry here, rather than waiting for
+	// PublishLocalCertificate on the next start, and the listener Reconfigure
+	// starts below serves TLS from the first connection. ADR-0005 verified a join
+	// into a cluster that was on required from the start.
+	//
+	// The keypair is loaded, not only the certificate read, because the listener
+	// needs both and a certificate whose key is gone would leave a cluster that
+	// cannot serve at all. Without a usable keypair the create is refused rather
+	// than started in plaintext: a cluster that quietly began permissive is the
+	// state this change exists to end, and it would stay that way until somebody
+	// noticed. The test harness runs with no certificates (PULSEHA_TEST skips
+	// them), and is the one place a cluster still starts permissive for want of
+	// one.
+	tlsMode := config.TLSModeRequired
+	localCert := ""
+	if _, err := clustertls.LocalKeypair(s.certDir); err != nil {
+		if !testMode {
+			s.logger.Error("CreateCluster refused: this node has no usable TLS keypair", "error", err)
+			return &rpc.CreateClusterResponse{
+				Success: false,
+				Message: fmt.Sprintf("this node has no usable TLS certificate, and a new cluster "+
+					"requires one: %v", err),
+			}, nil
+		}
+		s.logger.Debug("PULSEHA_TEST=true and no keypair: creating the cluster permissive")
+		tlsMode = config.TLSModePermissive
+	} else {
+		localCert = s.localCertificatePEM()
 	}
 
 	// Generate a unique node ID
@@ -5311,6 +5547,7 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 		IP:       req.BindIp,
 		Port:     bindPort,
 		IPGroups: make(map[string][]string),
+		TLSCert:  localCert,
 	}
 
 	// Set local node to the generated ID
@@ -5318,6 +5555,7 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 
 	// Set the cluster mode
 	s.config.Pulse.Mode = req.Mode
+	s.config.Pulse.TLSMode = tlsMode
 
 	// Create default IP groups for each network interface
 	interfaces, err := net.Interfaces()
@@ -5412,7 +5650,7 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	}
 
 	// After successfully creating the cluster, start the health checker
-	s.startHealthChecker()
+	s.startHealthChecker(s.currentConfig())
 
 	// Best-effort: wait briefly for the cluster listener to be ready to accept connections
 	// This improves UX by ensuring the service is reachable immediately after successful creation
@@ -5442,12 +5680,15 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	s.logger.Info("Cluster created successfully")
+	s.logger.Info("Cluster created successfully", "tls_mode", tlsMode)
 	return &rpc.CreateClusterResponse{
 		Success: true,
 		Message: "cluster created successfully",
-		Token:   clusterToken,
-		NodeId:  nodeID,
+		// The join token as an operator carries it: on a required cluster that is
+		// the secret plus this node's fingerprint, and the bare secret would send
+		// the joiner at the TLS listener in plaintext, to be refused.
+		Token:  s.presentableTokenLocked(s.config, clusterToken),
+		NodeId: nodeID,
 	}, nil
 }
 
@@ -5492,6 +5733,7 @@ func (s *Server) Token(ctx context.Context, req *rpc.TokenRequest) (*rpc.TokenRe
 	}
 
 	// Update the config
+	s.retireClusterToken(currentToken)
 	s.config.Pulse.ClusterToken = newToken
 
 	// TODO: Implement cluster-wide config synchronization
@@ -5721,6 +5963,18 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 	preSyncEpoch := s.GetClusterEpoch()
 
 	if isFullConfig {
+		// Before the version is looked at, because the answer to a version is an
+		// invitation: told that this node is ahead, the sender would pull this
+		// cluster's config in turn. Permanent, since no retry can change it.
+		if configFromAnotherCluster(s.currentConfig(), req.Config) {
+			s.logger.Warn("CONFIG_SYNC: refusing the config of a cluster this node is not in",
+				"sender", senderID)
+			return &rpc.ConfigSyncResponse{
+				Success: false,
+				Message: permanentRejectionPrefix + "this node belongs to a different cluster",
+			}, nil
+		}
+
 		// Drop a snapshot the sender has already superseded. ConfigSync applies a
 		// carried group wholesale, and since defect #43 applies its absence too, so
 		// an older snapshot delivered late used to overwrite a newer one with no way
@@ -5774,6 +6028,8 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			}, nil
 		}
 
+		reassertOwnID := false
+		var superseded []string
 		// Preserve the local node identity from our existing configuration to avoid adopting remote LocalNode
 		prevLocalID := cur.Pulse.LocalNode
 		if prevLocalID != "" && newConfig.Pulse.LocalNode != prevLocalID {
@@ -5788,6 +6044,25 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					// Shallow copy to avoid aliasing
 					copied := *existing
 					newConfig.Nodes[prevLocalID] = &copied
+
+					// The sender may not have heard that this node rejoined, and
+					// names it by the id it had before. Left there, every member
+					// goes back to the old id while this node keeps its own, and
+					// no vote between them can pass. Only this node knows its id
+					// for certain, so it corrects the config and publishes that:
+					// see reassertOwnID below.
+					//
+					// Only for its own address and port, which no other running
+					// machine can have. A node that was removed is not named at
+					// all and must not put itself back, and two machines sharing a
+					// hostname would each go on correcting the other.
+					for id, node := range newConfig.Nodes {
+						if id != prevLocalID && node != nil && sameEndpoint(existing, node) {
+							delete(newConfig.Nodes, id)
+							superseded = append(superseded, id)
+							reassertOwnID = true
+						}
+					}
 				}
 			}
 		}
@@ -5960,6 +6235,16 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			}
 			nIncoming, ok := newConfig.Nodes[nodeID]
 			if !ok || nIncoming == nil {
+				// The same machine under another id left and joined again. Keeping
+				// the old id too left the choice to loadInitialMembers, which cannot
+				// tell which is current, and a member that kept the old one disagreed
+				// with the rest about who may vote.
+				if newID := replacementFor(existing, newConfig.Nodes); newID != "" {
+					s.logger.Info("CONFIG_SYNC: node rejoined under a new id, dropping the old one",
+						"hostname", existing.Hostname, "old_id", nodeID, "new_id", newID)
+					superseded = append(superseded, nodeID)
+					continue
+				}
 				// Keep existing node entirely if absent
 				copied := *existing
 				if copied.IPGroups != nil {
@@ -6024,6 +6309,13 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 
 		s.config = newConfig
 
+		// The sender has rotated the cluster token, so peers that have not yet
+		// heard are still on the one this node is about to stop using
+		// (END-3614). See membership.RetiredClusterTokenGrace.
+		if cur.Pulse.ClusterToken != "" && newConfig.Pulse.ClusterToken != cur.Pulse.ClusterToken {
+			s.retireClusterToken(cur.Pulse.ClusterToken)
+		}
+
 		// Adopted in the same critical section as the pointer swap, and only once
 		// the config is actually in place: a save failure above cannot make this
 		// node claim a version it never applied, and a local mutation cannot land
@@ -6049,9 +6341,15 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// once in turn), and each node's value only has to travel once. An empty
 		// local certificate is not re-published — that would wipe the cluster's
 		// copy for a node that simply has not published yet.
+		if reassertOwnID {
+			s.logger.Info("CONFIG_SYNC: publishing this node's id, which the adopted config named by an old one",
+				"sender", senderID, "old_ids", superseded, "adopted_version", incomingStamp.version)
+		}
 		if reassertOwnCert {
 			s.logger.Info("CONFIG_SYNC: publishing this node's certificate, which the adopted config did not carry",
 				"sender", senderID, "adopted_version", incomingStamp.version, "adopted_origin", incomingStamp.origin)
+		}
+		if reassertOwnID || reassertOwnCert {
 			s.markConfigDirty()
 		}
 
@@ -6084,6 +6382,9 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// Immediately refresh member list from new configuration so peers become visible
 		s.logger.Debug("CONFIG_SYNC: Updating member list with new config")
 		s.memberList.UpdateConfig(installed)
+		for _, id := range superseded {
+			s.memberList.ForgetMember(id)
+		}
 
 		s.logger.Debug("CONFIG_SYNC: Loading initial members")
 		if err := s.loadInitialMembers(installed); err != nil {
@@ -6970,7 +7271,7 @@ func (s *Server) ResyncNetwork(ctx context.Context, req *rpc.ResyncNetworkReques
 			return &rpc.ResyncNetworkResponse{Success: false, Message: fmt.Sprintf("failed to reconfigure server: %v", err)}, nil
 		}
 
-		s.startHealthChecker()
+		s.startHealthChecker(s.currentConfig())
 
 		// Wait briefly for the cluster listener to become ready after resync
 		if localNode, err := s.config.GetLocalNode(); err == nil {
@@ -7113,6 +7414,53 @@ func (s *Server) ResyncNetwork(ctx context.Context, req *rpc.ResyncNetworkReques
 	return &rpc.ResyncNetworkResponse{Success: true, Message: "network resynced"}, nil
 }
 
+// claimBeforePlacing adds ips to this node's own claim in active-active, before they go
+// up. In active-passive the claim does not decide what a node holds, and it does nothing.
+//
+// It also makes a Passive or Unknown node Active: being given an address is what that
+// means in this mode, and the monitor drops any address added to a node that is not.
+// A node in maintenance stays there; a bring-up must not promote it.
+//
+// takeBack undoes it for the addresses that did not come up: those it added, and the
+// change to Active if that leaves the node with none.
+func (s *Server) claimBeforePlacing(ips []string) (takeBack func(failed []string)) {
+	cfg := s.currentConfig()
+	local := s.memberList.GetMemberByID(cfg.Pulse.LocalNode)
+	if cfg.Pulse.Mode != "active-active" || local == nil || len(ips) == 0 {
+		return func([]string) {}
+	}
+	var before membership.Claim
+	var promoted bool
+	local.UpdateClaim(func(current membership.Claim) (membership.Claim, bool) {
+		before = current
+		promoted = current.Status == membership.StatusPassive || current.Status == membership.StatusUnknown
+		if promoted {
+			current.Status = membership.StatusActive
+		}
+		return current.WithAddresses(ips...), true
+	})
+	// Outside the closure, so nothing but the claim itself happens with the lock held.
+	if promoted {
+		s.logger.Info("BringUpIP: Transitioned local node to Active for active-active mode")
+	}
+
+	return func(failed []string) {
+		local.UpdateClaim(func(current membership.Claim) (membership.Claim, bool) {
+			var kept []string
+			for _, ip := range current.ActiveIPs {
+				if slices.Contains(before.ActiveIPs, ip) || !slices.Contains(failed, ip) {
+					kept = append(kept, ip)
+				}
+			}
+			current.ActiveIPs = kept
+			if promoted && len(kept) == 0 && current.Status == membership.StatusActive {
+				current.Status = before.Status
+			}
+			return current, true
+		})
+	}
+}
+
 // BringUpIP implements the Server.BringUpIP RPC for remote IP assignment
 func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIpResponse, error) {
 	if err := ctx.Err(); err != nil {
@@ -7152,6 +7500,13 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	// Still before the placement below, where the per-address call was: the
 	// expectation has to exist before the address does, or the netlink watcher's
 	// restore path and the enforce pass disagree about whether it belongs here.
+	//
+	// In active-active that expectation is this node's own claim, not the cache
+	// AddExpectedIPs writes: the pass it wakes re-derives the cache from the claim. So
+	// the claim comes first, as it does in Member.AddActiveIPs. Recorded only after the
+	// addresses were up, it lost to that pass every time, and a node given a failed
+	// peer's address took it straight down again.
+	takeBack := s.claimBeforePlacing(normalized)
 	s.ipMonitor.AddExpectedIPs(req.Iface, normalized)
 
 	// One snapshot for the whole request, so an address this node already holds on
@@ -7252,63 +7607,31 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	// placement remains recorded and can be retried without rolling back ownership.
 	if len(failed) > 0 {
 		s.rollBackUnverifiedAdditions(req.Iface, failed)
+		takeBack(failed)
 	}
 
-	// In active-active mode: if the local node is Passive/Unknown, this BringUpIP
-	// call means the coordinator has assigned these IPs to us. Transition to
-	// Active so the ENFORCE loop doesn't immediately strip the IPs back off.
-	if s.config.Pulse.Mode == "active-active" && len(verified) > 0 {
-		localID, err := s.config.GetLocalNodeUUID()
-		if err == nil {
-			localMember := s.memberList.GetMemberByID(localID)
-			if localMember != nil {
-				var promoted bool
-				localMember.UpdateClaim(func(current membership.Claim) (membership.Claim, bool) {
-					// Only from Passive or Unknown. A node the operator has put
-					// in maintenance must not be promoted by an incoming
-					// bring-up, and one already Active needs no transition.
-					if current.Status == membership.StatusPassive || current.Status == membership.StatusUnknown {
-						current.Status = membership.StatusActive
-						promoted = true
-					}
-					// The normalized forms, not the raw request: this list is what
-					// IPMonitor.deriveExpectedIPs matches against the configured group
-					// to decide what this node is still expected to hold, so an entry
-					// spelled differently there is an entry that expectation misses.
-					return current.WithAddresses(verified...), true
-				})
-				// Logged after the decision returns, so nothing but the claim
-				// itself happens with the member lock held.
-				if promoted {
-					s.logger.Info("BringUpIP: Transitioned local node to Active for active-active mode")
-				}
+	// Deliberately no refreshLocalMonitorExpectedIPs() here. That call was defect
+	// #64's whole-share re-place, and it was this handler calling it on *every*
+	// request that made the flood: the function rescans the node's entire expected
+	// share against the kernel and issues a fresh s.BringUpIP for everything it finds
+	// missing, which re-enters this handler. So a one-address bring-up arriving mid-
+	// convergence turned into a 62-address bring-up — run 32's node-4 took 17 requests
+	// for the 62 addresses that were already its share plus 14 single-address ones, and
+	// the load rejected five correctly batched requests from #37's new batcher with
+	// DeadlineExceeded. Both the 62s and the 1s were this site, at different points in
+	// convergence; there is no per-address caller of BringUpIP to find.
+	//
+	// Nothing is lost by dropping it. AddExpectedIPs above already woke the enforce
+	// pass exactly once, and that pass does the same job strictly better: in
+	// active-active it re-derives the expectation set from this node's own assignments
+	// rather than trusting whoever wrote the cache last, takes one interface snapshot
+	// for the whole pass, and places what is missing with placeMissingFloatingIPs. Role
+	// transitions still refresh — SetMode, Promote, MakePassive, ConfigSync and the
+	// election paths all call it — and the 30s periodic reconcile backs all of them up.
 
-				// Deliberately no refreshLocalMonitorExpectedIPs() here. That call
-				// was defect #64's whole-share re-place, and it was this handler
-				// calling it on *every* request that made the flood: the function
-				// rescans the node's entire expected share against the kernel and
-				// issues a fresh s.BringUpIP for everything it finds missing, which
-				// re-enters this handler. So a one-address bring-up arriving mid-
-				// convergence turned into a 62-address bring-up — run 32's node-4
-				// took 17 requests for the 62 addresses that were already its share
-				// plus 14 single-address ones, and the load rejected five correctly
-				// batched requests from #37's new batcher with DeadlineExceeded.
-				// Both the 62s and the 1s were this site, at different points in
-				// convergence; there is no per-address caller of BringUpIP to find.
-				//
-				// Nothing is lost by dropping it. AddExpectedIPs above already woke
-				// the enforce pass exactly once, and that pass does the same job
-				// strictly better: in active-active it re-derives the expectation
-				// set from this node's own assignments rather than trusting whoever
-				// wrote the cache last, takes one interface snapshot for the whole
-				// pass, and places what is missing with placeMissingFloatingIPs.
-				// Role transitions still refresh — SetMode, Promote, MakePassive,
-				// ConfigSync and the election paths all call it — and the 30s
-				// periodic reconcile backs all of them up.
-			}
-		}
-	}
-
+	// The normalized forms, not the raw request: IPMonitor.deriveExpectedIPs matches
+	// this list against the configured group, so an entry spelled differently here is
+	// an entry that expectation misses.
 	s.recordVerifiedIPs(s.currentConfig().Pulse.LocalNode, verified, true)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -7445,6 +7768,13 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		s.logger.Warn("InitiateJoin rejected: node is already part of a cluster",
 			"target_host", req.TargetHost)
 		return &rpc.InitiateJoinResponse{Success: false, Message: "node is already part of a cluster; leave first"}, nil
+	}
+
+	// Without them this node cannot tell which epochs it already voted in, and
+	// could vote twice in one.
+	if err := s.checkEarlierVotes(); err != nil {
+		return &rpc.InitiateJoinResponse{Success: false, Message: "cannot read this node's earlier votes; " +
+			"restore the file, or remove it if this node has not voted in that cluster recently: " + err.Error()}, nil
 	}
 
 	targetPort := req.TargetPort
@@ -7591,6 +7921,13 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		"configReceived", jResp.ClusterConfig != nil,
 		"configSize", len(jResp.ClusterConfig))
 
+	// Before this node takes the id, and so before it can vote under it. A failure
+	// does not undo a join the cluster has already accepted; it stops this node
+	// voting instead.
+	if err := s.barEarlierVotes(jResp.NodeId, configMembers(jResp.ClusterConfig)); err != nil {
+		s.logger.Warn("INITIATE_JOIN: could not record which epochs this node already voted in; it will not vote until it restarts or joins again", "error", err)
+	}
+
 	// If target returned full cluster config, sync it locally
 	if jResp.ClusterConfig != nil {
 		s.logger.Info("INITIATE_JOIN: Received cluster config from target, syncing locally")
@@ -7652,7 +7989,7 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	}
 
 	// Ensure health checker is running post-join and reconcile VIPs according to local role
-	s.startHealthChecker()
+	s.startHealthChecker(s.currentConfig())
 	// REMOVED: Redundant refresh call - health checker already handles VIP reconciliation after join
 	// The startHealthChecker above will trigger health check logic that handles VIP assignments
 	// go s.refreshLocalMonitorExpectedIPs()
@@ -7662,9 +7999,27 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	for id, m := range s.memberList.MembersSnapshot() {
 		states[id] = m.GetStatus()
 	}
+	// Votes are loaded first, so that the epoch published is past any this machine
+	// voted in under an earlier id. Otherwise it would refuse its peers' epoch.
+	if cfg, err := s.voteConfig(); err == nil {
+		if _, err := s.votingEpoch(cfg); err != nil {
+			s.logger.Warn("INITIATE_JOIN: voting state unavailable; this node cannot vote", "error", err)
+		}
+	}
 	_ = s.broadcastNextEpoch(states)
 
 	return &rpc.InitiateJoinResponse{Success: true, Message: "join initiated"}, nil
+}
+
+// configMembers returns the node ids a config payload names.
+func configMembers(payload []byte) []string {
+	var cfg struct {
+		Nodes map[string]json.RawMessage `json:"nodes"`
+	}
+	if json.Unmarshal(payload, &cfg) != nil {
+		return nil
+	}
+	return slices.Collect(maps.Keys(cfg.Nodes))
 }
 
 // preflightBind verifies that we can bind a TCP listener on the given ip:port

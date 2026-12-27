@@ -150,9 +150,3 @@ func TestMemberList_RemoveMember(t *testing.T) {
 	assert.Error(t, err)
 	assert.Equal(t, 1, len(memberList.Members))
 }
-
-func TestMemberList_RedistributeIPs(t *testing.T) {
-	// Redistribution now relies on server-driven orchestration and network helpers.
-	// This scenario is covered by integration tests.
-	t.Skip("RedistributeIPs behavior depends on server IP orchestration; covered in integration tests")
-}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	log "github.com/charmbracelet/log"
 	"github.com/syleron/pulseha/packages/config"
@@ -547,5 +548,51 @@ func TestAConfirmedDeepCheckReturnsTheNodeToTheCheapPath(t *testing.T) {
 		t.Errorf("%d deep checks across 10 cycles after the node was confirmed, "+
 			"want at most 3 — a recovered node must go back to the five-cycle "+
 			"schedule rather than staying on the expensive path", got)
+	}
+}
+
+// A peer still on the cluster token this node has just rotated away from is a
+// member the broadcast has not reached yet, not a node from another cluster
+// (END-3614). It refuses our check, because our token is newer than its own,
+// and echoes the one it holds. Read as a rejection that latches until a later
+// deep check, which with a slow hcs_interval outlasts fo_limit -- so rotating
+// the token on the switch to tls_mode=required would fail the peer over.
+//
+// The negative controls are the other two cases: the same refusal from a token
+// this node never held, and from the retired token once the grace has run out,
+// still latch.
+func TestAPeerStillOnTheRetiredTokenIsNotAForeignCluster(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retired string
+		until   time.Duration
+		echo    string
+		want    membershipVerdict
+	}{
+		{
+			name: "echoes the token this node retired", retired: "token-old",
+			until: RetiredClusterTokenGrace, echo: "token-old", want: membershipUnverified,
+		},
+		{
+			name: "echoes a token this node never held", retired: "token-old",
+			until: RetiredClusterTokenGrace, echo: "token-b", want: membershipRejected,
+		},
+		{
+			name: "echoes the retired token after the grace", retired: "token-old",
+			until: -time.Second, echo: "token-old", want: membershipRejected,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, peer, _ := newLatchTestChecker(t)
+			h.deepCheck = nil // the real thing
+			h.members.RetireClusterToken(tc.retired, time.Now().Add(tc.until))
+			servePeer(t, peer, &rpc.HealthCheckResponse{
+				Success: false, Message: "cluster token mismatch", ClusterToken: tc.echo,
+			})
+
+			if got := h.checkClusterMembership(peer); got != tc.want {
+				t.Errorf("verdict = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }

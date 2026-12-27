@@ -1,9 +1,12 @@
 package membership
 
 import (
+	"crypto/subtle"
 	"fmt"
+	"slices"
 	"sort"
 	"sync/atomic"
+	"time"
 
 	log "github.com/charmbracelet/log"
 	"github.com/syleron/pulseha/internal/ipam"
@@ -31,6 +34,56 @@ type MemberList struct {
 	// suite found it on the first run, which the unit suite could not: nothing
 	// there drives a member all the way to dialling.
 	certDir atomic.Pointer[string]
+
+	// retiredToken is the cluster token this node held before its most recent
+	// change, and until when a peer presenting it is read as behind rather than
+	// foreign. See RetireClusterToken. Atomic for the same reason as certDir: the
+	// health checker and the HealthCheck handler both read it on every call.
+	retiredToken atomic.Pointer[retiredClusterToken]
+}
+
+// RetiredClusterTokenGrace is how long a replaced cluster token keeps being
+// recognised as this cluster's (END-3614).
+//
+// A rotation reaches the peers by broadcast, so for a moment the nodes hold
+// different tokens, and a health check reads a different token as a different
+// cluster and latches that verdict until a later deep check (every fifth cycle)
+// confirms otherwise. With a slow hcs_interval that latch outlasts fo_limit, and
+// a token rotation turns into a failover. The broadcast takes well under a
+// second on a healthy cluster; two minutes also covers the broadcaster's retries
+// to a peer that missed it. After that a peer still holding the old token is
+// treated as the different cluster it then is.
+const RetiredClusterTokenGrace = 2 * time.Minute
+
+type retiredClusterToken struct {
+	token string
+	until time.Time
+}
+
+// RetireClusterToken records that this node has stopped using token, and that a
+// peer presenting it until the given time is a member that has not yet heard of
+// the change rather than a node from another cluster.
+//
+// Only the health check consults it. It does not let the retired token join,
+// vote, or do anything else: a token is retired because it may have been seen,
+// and the health check is the one place where mistaking a lagging peer for a
+// foreign one costs a failover.
+func (m *MemberList) RetireClusterToken(token string, until time.Time) {
+	if token == "" {
+		return
+	}
+	m.retiredToken.Store(&retiredClusterToken{token: token, until: until})
+}
+
+// IsRetiredClusterToken reports whether token is the one this node retired, and
+// the grace period has not yet run out. Constant-time, because the HealthCheck
+// handler calls it with a token any peer can send.
+func (m *MemberList) IsRetiredClusterToken(token string, now time.Time) bool {
+	r := m.retiredToken.Load()
+	if r == nil || token == "" || now.After(r.until) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(r.token)) == 1
 }
 
 // SetCertDir points this node's TLS identity at a directory other than the
@@ -163,18 +216,7 @@ func (m *MemberList) UpdateConfig(cfg *config.Config) {
 		"total_members", len(m.Members))
 }
 
-// RedistributeIPs handles redistribution of failed IPs to healthy nodes
-func (m *MemberList) RedistributeIPs(failedIPs []string) error {
-	m.Lock()
-	defer m.Unlock()
-
-	return m.redistributeIPsLocked(failedIPs)
-}
-
-// redistributeIPsLocked is RedistributeIPs' body, split out because the member
-// list lock is not reentrant and RemoveMember redistributes while already
-// holding it — calling the exported method there deadlocked the daemon on every
-// removal of a node that still held addresses.
+// redistributeIPsLocked places a removed member's IPs on healthy nodes.
 //
 // Requires m.Lock() held.
 func (m *MemberList) redistributeIPsLocked(failedIPs []string) error {
@@ -203,30 +245,69 @@ func (m *MemberList) redistributeIPsLocked(failedIPs []string) error {
 		}
 
 	case "active-active":
-		// Calculate IP distribution based on node capacity
-		distribution := m.calculateIPDistribution(failedIPs, availableNodes)
-
-		// Apply the new IP assignments
-		for _, node := range availableNodes {
-			ips := distribution[node.Hostname]
-			if len(ips) == 0 {
-				continue
-			}
-
-			// Merge with the node's existing assignments; MakeActive would
-			// replace them and lose track of IPs the node already hosts.
-			if err := node.AddActiveIPs(ips); err != nil {
-				m.logger.Error("Failed to assign IPs to node", "hostname", node.Hostname, "error", err)
-				// Continue with other nodes even if one fails
-				continue
-			}
-		}
+		m.placeLocked(m.planLocked(failedIPs, availableNodes), availableNodes)
 
 	default:
 		return fmt.Errorf("invalid cluster mode: %s", m.config.Pulse.Mode)
 	}
 
 	return nil
+}
+
+// PlanPlacement decides which node each of ips goes to in active-active, node id to
+// addresses, and places nothing. Place carries it out. They are apart so that the
+// caller can ask the network about the addresses without holding the lock.
+func (m *MemberList) PlanPlacement(ips []string) map[string][]string {
+	m.Lock()
+	defer m.Unlock()
+	return m.planLocked(ips, m.getAvailableNodes())
+}
+
+// Place brings plan's addresses up on the nodes it names. The plan may be seconds old,
+// so what no longer holds of it is left for the next pass: a node that has become
+// unavailable, an address a member has claimed since, such as one that came back, and
+// all of it if the cluster is no longer active-active, where one node carries them all.
+func (m *MemberList) Place(plan map[string][]string) error {
+	m.Lock()
+	defer m.Unlock()
+	if m.config.Pulse.Mode != "active-active" {
+		return fmt.Errorf("the cluster is no longer active-active")
+	}
+	for id, ips := range plan {
+		plan[id] = m.unclaimedLocked(ips)
+	}
+	nodes := m.getAvailableNodes()
+	if len(nodes) == 0 {
+		return fmt.Errorf("no available nodes for IP redistribution")
+	}
+	m.placeLocked(plan, nodes)
+	return nil
+}
+
+func (m *MemberList) planLocked(ips []string, nodes []*Member) map[string][]string {
+	byHostname := m.calculateIPDistribution(ips, nodes)
+	plan := make(map[string][]string, len(byHostname))
+	for _, node := range nodes {
+		if ips := byHostname[node.Hostname]; len(ips) > 0 {
+			plan[node.ID] = ips
+		}
+	}
+	return plan
+}
+
+func (m *MemberList) placeLocked(plan map[string][]string, nodes []*Member) {
+	for _, node := range nodes {
+		ips := plan[node.ID]
+		if len(ips) == 0 {
+			continue
+		}
+		// Merge with the node's existing assignments; MakeActive would
+		// replace them and lose track of IPs the node already hosts.
+		if err := node.AddActiveIPs(ips); err != nil {
+			// Continue with other nodes even if one fails
+			m.logger.Error("Failed to assign IPs to node", "hostname", node.Hostname, "error", err)
+		}
+	}
 }
 
 // getAvailableNodes returns a list of nodes that can accept new IPs,
@@ -565,49 +646,62 @@ func (m *MemberList) RemoveMember(id string) error {
 	m.Lock()
 	defer m.Unlock()
 
-	// First try to find by node ID
-	if member, exists := m.Members[id]; exists {
-		// Found by node ID
-		m.logger.Debug("Removing member", "id", id)
-		// Redistribute IPs if member was active. GetActiveIPs reads under the
-		// member lock, and the locked variant is required here because this
-		// already holds the member list lock.
-		if held := member.GetActiveIPs(); len(held) > 0 {
-			if err := m.redistributeIPsLocked(held); err != nil {
-				m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
+	member := m.Members[id]
+	if member == nil {
+		for _, candidate := range m.Members {
+			if candidate.Hostname == id {
+				member = candidate
+				break
 			}
 		}
-
-		// TODO: Add selective connection cleanup - connections needed for voting
-		// member.Close()
-
-		// Remove member
-		delete(m.Members, id)
-		return nil
 	}
+	if member == nil {
+		return fmt.Errorf("member with ID or hostname %s not found", id)
+	}
+	m.logger.Debug("Removing member", "id", member.ID, "hostname", member.Hostname)
 
-	// If not found by ID, try to find by hostname
-	for _, member := range m.Members {
-		if member.Hostname == id {
-			// Found by hostname
-			m.logger.Debug("Removing member by hostname", "hostname", id, "id", member.ID)
-			// Redistribute IPs if member was active (see the by-ID branch above).
-			if held := member.GetActiveIPs(); len(held) > 0 {
-				if err := m.redistributeIPsLocked(held); err != nil {
-					m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
-				}
-			}
-
-			// TODO: Add selective connection cleanup - connections needed for voting
-			// member.Close()
-
-			// Remove member
-			delete(m.Members, member.ID)
-			return nil
+	// Redistribute what it held. This runs on every node, and only the coordinator
+	// clears what a failed member held once it has placed it elsewhere, so the record
+	// here can be of addresses another member serves by now.
+	if held := m.unclaimedLocked(member.GetActiveIPs(), member.ID); len(held) > 0 {
+		if err := m.redistributeIPsLocked(held); err != nil {
+			m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
 		}
 	}
 
-	return fmt.Errorf("member with ID or hostname %s not found", id)
+	// TODO: Add selective connection cleanup - connections needed for voting
+	// member.Close()
+
+	delete(m.Members, member.ID)
+	return nil
+}
+
+// unclaimedLocked returns those of ips that no member claims, not counting except.
+//
+// Requires m.Lock() held.
+func (m *MemberList) unclaimedLocked(ips []string, except ...string) []string {
+	claimed := make(map[string]bool)
+	for id, member := range m.Members {
+		if slices.Contains(except, id) {
+			continue
+		}
+		for _, ip := range member.GetActiveIPs() {
+			claimed[ip] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(ips), func(ip string) bool { return claimed[ip] })
+}
+
+// ForgetMember drops a member without moving its addresses.
+//
+// For an id that is out of date rather than a node that is gone: the machine
+// rejoined under another id, or the config names it twice. RemoveMember would
+// treat its last known addresses as failed and hand them to whoever is available,
+// making that node Active with no vote.
+func (m *MemberList) ForgetMember(id string) {
+	m.Lock()
+	defer m.Unlock()
+	delete(m.Members, id)
 }
 
 // GetMemberByIdentifier returns a member by either node ID or hostname

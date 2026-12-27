@@ -379,7 +379,7 @@ func (m *IPMonitor) enforceExpectations() {
 		// node is not assigned; if it really has failed, the coordinator reclaims
 		// the rest after the failover limit and that path brings them down.
 		if cfg.Pulse.Mode == "active-active" {
-			m.releaseUnassignedIPs(localID, m.deriveExpectedIPs(localID, member))
+			m.releaseUnassignedIPs(localID)
 			m.logger.Info("ENFORCE: Completed cleanup for non-Active active-active node")
 			return
 		}
@@ -535,9 +535,8 @@ func (m *IPMonitor) enforceExpectations() {
 	// addresses against an expectation of 50, every one of the surplus also up on
 	// its new owner (docs/TEST-PLAN.md defects #2/#26).
 	//
-	// This keys off the expectation set, which is recomputed from the config at
-	// the top of this function. An earlier attempt at this pass was reverted
-	// because that record could not be trusted — a node listed one address while
+	// This keys off the expectation set, which it recomputes from the config. An
+	// earlier attempt at this pass was reverted because that record could not be trusted — a node listed one address while
 	// serving a hundred the coordinator had given it, so the pass tore down
 	// legitimate traffic. What made the record reliable was fixing its writers:
 	// the mode switch now seeds the owner's assignments on every node, and a busy
@@ -552,7 +551,7 @@ func (m *IPMonitor) enforceExpectations() {
 	// stated reason was that the expectation set could not be trusted in
 	// active-passive, and since #105 it is derived from the config on every tick
 	// in both modes, which is the same footing active-active stands on.
-	m.releaseUnassignedIPs(localID, expectations)
+	m.releaseUnassignedIPs(localID)
 
 	m.logger.Debug("ENFORCE: Completed enforceExpectations")
 }
@@ -618,7 +617,7 @@ func (m *IPMonitor) keepFloatingIPsSecondary(iface string, floating []string) {
 // its expectation set would be empty for want of configuration, not because it
 // should be serving nothing, and acting on that would tear down live traffic on
 // a cluster mid-sync.
-func (m *IPMonitor) releaseUnassignedIPs(localID string, expectations map[string][]string) {
+func (m *IPMonitor) releaseUnassignedIPs(localID string) {
 	cfg := m.members.Config()
 	if cfg == nil {
 		return
@@ -666,10 +665,26 @@ func (m *IPMonitor) releaseUnassignedIPs(localID string, expectations map[string
 		return err == nil && exists && foundIface == iface
 	}
 
+	// Worked out after the inventory, not handed in from the top of the pass. A claim is
+	// recorded before its address goes up, so every address the inventory shows is
+	// accounted for here; against older expectations one that went up during the pass
+	// would look unassigned.
+	member := m.members.GetMemberByID(localID)
+	if member == nil {
+		return
+	}
+	expectations := m.deriveExpectedIPs(localID, member)
+	if expectations == nil {
+		return // the config lost this node since the check above
+	}
+
 	surplus := surplusFloatingIPs(configured, expectations, locate)
 	for iface, ips := range surplus {
 		m.logger.Warn("ENFORCE: releasing floating IPs this node is no longer assigned",
 			"iface", iface, "count", len(ips))
+		// The stored set can predate an unassign that arrived during this pass, and the
+		// watcher restores from it.
+		m.ForgetExpectedIPs(iface, ips)
 	}
 
 	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, network.BringIPdown)
