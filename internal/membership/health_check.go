@@ -1431,16 +1431,25 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 	moved := h.rebalanceActiveActive(members)
 
 	// Broadcast so peers converge on the new assignments quickly.
-	if (deduped || redistributed || moved) && h.server != nil {
-		states := getMemberStatusMap()
-		for id, m := range members {
-			m.mu.Lock()
-			states[id] = m.Status
-			m.mu.Unlock()
-		}
-		_ = h.server.BroadcastClusterState(states, h.server.GetClusterEpoch()+1, h.getCurrentLeaderID(), nil)
-		putMemberStatusMap(states)
+	if deduped || redistributed || moved {
+		h.broadcastStatuses(members)
 	}
+}
+
+// broadcastStatuses tells every node the status of each of members, as a decision: at a
+// new epoch, which overrides what they hold.
+func (h *HealthChecker) broadcastStatuses(members map[string]*Member) {
+	if h.server == nil {
+		return
+	}
+	states := getMemberStatusMap()
+	for id, m := range members {
+		m.mu.Lock()
+		states[id] = m.Status
+		m.mu.Unlock()
+	}
+	_ = h.server.BroadcastClusterState(states, h.server.GetClusterEpoch()+1, h.getCurrentLeaderID(), nil)
+	putMemberStatusMap(states)
 }
 
 // clusterCoordinator returns the ID of the node that should orchestrate
@@ -1728,7 +1737,7 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 	}
 
 	h.logger.Warnf("ACTIVE_CHECK: redistributing %d orphaned floating IP(s)", len(orphaned))
-	if err := h.members.Place(plan); err != nil {
+	if err := h.members.Place(plan, func() { h.broadcastStatuses(members) }); err != nil {
 		h.logger.Error("ACTIVE_CHECK: failed to redistribute orphaned IPs", "error", err)
 		return false
 	}

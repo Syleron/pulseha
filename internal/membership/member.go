@@ -2,6 +2,7 @@ package membership
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	log "github.com/charmbracelet/log"
@@ -118,9 +119,13 @@ type Member struct {
 	Score          int
 	Client         *client.Client
 	HCBusy         bool
-	config         *config.Config
 	logger         *log.Logger
 	memberList     *MemberList
+
+	// config is swapped by MemberList.UpdateConfig while this member may be part-way
+	// through bringing addresses up, which reads it with no lock held. Atomic rather
+	// than under mu because IsLocal reads it and is called with mu held.
+	config atomic.Pointer[config.Config]
 
 	// Active-Active support
 	ActiveIPs []string // IPs currently hosted by this member
@@ -227,18 +232,25 @@ func NewMember(id string, hostname string, cfg *config.Config, logger *log.Logge
 		ID:       id,
 		Hostname: hostname,
 		Status:   StatusUnknown,
-		config:   cfg,
 		logger:   logger,
 	}
+	member.config.Store(cfg)
 
 	logger.Debug(fmt.Sprintf("Member instance created successfully for %s (ID: %s)", hostname, id))
 	return member
 }
 
-// initializeClient initializes the client connection if needed
-func (m *Member) initializeClient() error {
-	if m.Client != nil {
-		return nil
+// initializeClient returns the client connection to this member, making it if needed.
+//
+// The caller uses what is returned and not m.Client, which dropClient can clear at any
+// moment. Dialling happens with no lock held, so two callers may both dial; the second
+// to finish keeps the first one's.
+func (m *Member) initializeClient() (*client.Client, error) {
+	m.mu.Lock()
+	existing := m.Client
+	m.mu.Unlock()
+	if existing != nil {
+		return existing, nil
 	}
 
 	m.logger.Debug(fmt.Sprintf("Initializing client connection for member %s", m.Hostname))
@@ -246,17 +258,17 @@ func (m *Member) initializeClient() error {
 	// Get node config
 	// Prefer lookup by member ID (config Nodes is keyed by ID)
 	var node *config.Node
-	if n, ok := m.config.Nodes[m.ID]; ok {
+	if n, ok := m.config.Load().Nodes[m.ID]; ok {
 		node = n
 	}
 	if node == nil {
-		return fmt.Errorf("no configuration found for member %s", m.Hostname)
+		return nil, fmt.Errorf("no configuration found for member %s", m.Hostname)
 	}
 
 	// Create new client
 	c, err := client.New()
 	if err != nil {
-		return fmt.Errorf("failed to create client: %v", err)
+		return nil, fmt.Errorf("failed to create client: %v", err)
 	}
 
 	// Connect to the member, over TLS once the cluster requires it.
@@ -266,17 +278,23 @@ func (m *Member) initializeClient() error {
 	// the mode and the trust set the cluster is on now. A failure here is a
 	// failure to connect and is returned as one -- a cluster that requires TLS
 	// must not be reached in clear because the credentials would not assemble.
-	creds, err := clustertls.ClientCredentials(m.certDir(), func() *config.Config { return m.config })
+	creds, err := clustertls.ClientCredentials(m.certDir(), m.config.Load)
 	if err != nil {
-		return fmt.Errorf("failed to build TLS credentials for member %s: %v", m.Hostname, err)
+		return nil, fmt.Errorf("failed to build TLS credentials for member %s: %v", m.Hostname, err)
 	}
 	if err := c.Connect(node.IP, node.Port, creds); err != nil {
-		return fmt.Errorf("failed to connect to member %s: %v", m.Hostname, err)
+		return nil, fmt.Errorf("failed to connect to member %s: %v", m.Hostname, err)
 	}
 
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Client != nil {
+		c.Close()
+		return m.Client, nil
+	}
 	m.Client = c
 	m.logger.Debug(fmt.Sprintf("Client connection initialized for member %s", m.Hostname))
-	return nil
+	return c, nil
 }
 
 // Close properly closes the member's client connection to prevent memory leaks
@@ -312,28 +330,21 @@ func (m *Member) MakeActive(ips []string) error {
 	return m.BringUpIPs(ips)
 }
 
-// AddActiveIPs assigns additional IPs to this member without dropping the
-// IPs it already holds. The member is promoted to Active and only the newly
-// added IPs are brought up. Used for incremental redistribution in
-// active-active mode, where MakeActive's replace semantics would lose track
-// of a node's existing assignments.
-func (m *Member) AddActiveIPs(ips []string) error {
-	// The claim change and the addresses it added, decided under one lock. Only
-	// what was genuinely new gets brought up: re-announcing an address this
-	// member already holds is what defect #33's stale announce set cost.
-	var added []string
+// claimActiveIPs records ips as this member's, on top of what it already holds, and makes
+// it Active. It returns the ones that were new, which the caller brings up once it has let
+// go of the member list lock (docs/adr/0004). MakeActive replaces the claim instead, which
+// in active-active would lose track of the addresses the node already hosts.
+//
+// Only what was new is returned: re-announcing an address this member already holds is
+// what defect #33's stale announce set cost. promoted says it was not Active before.
+func (m *Member) claimActiveIPs(ips []string) (added []string, promoted bool) {
 	m.UpdateClaim(func(current Claim) (Claim, bool) {
+		promoted = current.Status != StatusActive
 		added = addressesNotIn(current.ActiveIPs, ips)
 		current.Status = StatusActive
 		return current.WithAddresses(ips...), true
 	})
-
-	if len(added) == 0 {
-		return nil
-	}
-	// Outside the lock, per docs/adr/0004. See MakeActive for what holding it
-	// across a bring-up cost.
-	return m.BringUpIPs(added)
+	return added, promoted
 }
 
 // addressesNotIn returns the entries of want that held does not already
@@ -360,7 +371,7 @@ func addressesNotIn(held, want []string) []string {
 // leaving the rest untouched. Bookkeeping only: it brings nothing down, because
 // its caller is the release pass, which has already done that.
 //
-// The counterpart to AddActiveIPs, and it exists because the enforce loop
+// The counterpart to claimActiveIPs, and it exists because the enforce loop
 // releases addresses locally without going through the BringDownIP RPC handler,
 // so the list that handler maintains was never updated. Every address the pass
 // released stayed on the list permanently — reported as held by a node serving
@@ -601,12 +612,13 @@ func (m *Member) BringUpIPs(ips []string) error {
 	}
 
 	// Remote: send one RPC per interface
-	if err := m.initializeClient(); err != nil {
+	peer, err := m.initializeClient()
+	if err != nil {
 		return fmt.Errorf("failed to initialize client for member %s: %w", m.Hostname, err)
 	}
 	for iface, ipList := range ifaceToIPs {
 		m.logger.Debug("Sending request to bring up IPs", "count", len(ipList), "hostname", m.Hostname, "iface", iface)
-		if _, err := m.Client.Send(client.ProtoFunction(client.SendBringUpIP), &rpc.UpIpRequest{Iface: iface, Ips: ipList}); err != nil {
+		if _, err := peer.Send(client.ProtoFunction(client.SendBringUpIP), &rpc.UpIpRequest{Iface: iface, Ips: ipList}); err != nil {
 			return err
 		}
 	}
@@ -733,12 +745,13 @@ func (m *Member) BringDownIPs(ips []string) error {
 	}
 
 	// Remote: send one RPC per interface
-	if err := m.initializeClient(); err != nil {
+	peer, err := m.initializeClient()
+	if err != nil {
 		return fmt.Errorf("failed to initialize client for member %s: %w", m.Hostname, err)
 	}
 	for iface, ipList := range ifaceToIPs {
 		m.logger.Debug("Sending request to bring down IPs", "count", len(ipList), "hostname", m.Hostname, "iface", iface)
-		if _, err := m.Client.Send(client.ProtoFunction(client.SendBringDownIP), &rpc.DownIpRequest{Iface: iface, Ips: ipList}); err != nil {
+		if _, err := peer.Send(client.ProtoFunction(client.SendBringDownIP), &rpc.DownIpRequest{Iface: iface, Ips: ipList}); err != nil {
 			return err
 		}
 	}
@@ -749,9 +762,11 @@ func (m *Member) BringDownIPs(ips []string) error {
 func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) {
 	ifaceToIPs := make(map[string][]string)
 
+	cfg := m.config.Load()
+
 	// Find node config by ID
 	var nodeCfg *config.Node
-	if n, ok := m.config.Nodes[m.ID]; ok {
+	if n, ok := cfg.Nodes[m.ID]; ok {
 		nodeCfg = n
 	}
 	if nodeCfg == nil {
@@ -770,7 +785,7 @@ func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) 
 	for _, ip := range ips {
 		var groupName string
 		matched := false
-		for g, ipList := range m.config.Groups {
+		for g, ipList := range cfg.Groups {
 			for _, gip := range ipList {
 				if gip == ip {
 					groupName = g
@@ -796,7 +811,8 @@ func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) 
 
 // IsLocal checks if this member is the local node
 func (m *Member) IsLocal() bool {
-	if m.config == nil {
+	cfg := m.config.Load()
+	if cfg == nil {
 		if m.logger != nil {
 			m.logger.Error("MEMBER: IsLocal() called with nil config",
 				"member_id", m.ID,
@@ -805,7 +821,7 @@ func (m *Member) IsLocal() bool {
 		return false
 	}
 
-	localNodeID, err := m.config.GetLocalNodeUUID()
+	localNodeID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
 		if m.logger != nil {
 			m.logger.Debug("MEMBER: IsLocal() GetLocalNodeUUID failed",

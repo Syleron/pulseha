@@ -7611,7 +7611,7 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	//
 	// In active-active that expectation is this node's own claim, not the cache
 	// AddExpectedIPs writes: the pass it wakes re-derives the cache from the claim. So
-	// the claim comes first, as it does in Member.AddActiveIPs. Recorded only after the
+	// the claim comes first, as it does in MemberList.Place. Recorded only after the
 	// addresses were up, it lost to that pass every time, and a node given a failed
 	// peer's address took it straight down again.
 	takeBack := s.claimBeforePlacing(normalized)

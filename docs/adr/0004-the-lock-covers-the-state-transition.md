@@ -14,8 +14,7 @@ deliberately.
 `EnterMaintenance` follow the rule today, and `#4`/`#8` are the record of what it cost to learn
 it. What does not follow it yet: `internal/server` still locks a `Member` and edits its exported
 fields directly at 22 sites, the *claim* vocabulary the rule implies does not exist, and
-`MakeActive`/`AddActiveIPs` still fuse the claim change to the bring-up rather than offering
-either half. This document is the target those are being moved towards, not a description of
+`MakeActive` still fuses the claim change to the bring-up rather than offering either half. This document is the target those are being moved towards, not a description of
 where they are. `END-2339`.
 
 ## Why the obvious alternative fails
@@ -56,10 +55,15 @@ the same function empties underneath it.
 
 ## What follows from the rule
 
-- **`MakeActive` and `AddActiveIPs` each do two things**, and the split is along this line: a
+- **The member list's lock is under the same rule.** Placing addresses in active-active
+  records every node's share under it, releases it, and only then brings them up, on all the
+  nodes at once. Held across the bring-up, it kept the coordinator from answering health
+  checks, which look the caller up in the list; past `fo_limit` a second node took over and
+  brought the same addresses up again. Removing a member does not follow it yet (#129).
+- **`MakeActive` does two things**, and the split is along this line: a
   claim change, then a bring-up. Callers that want only the claim — a mode switch that
   deliberately defers the address work until the server lock drops — need the first half
-  without the second, which is why the halves are separately callable rather than one method.
+  without the second, which is why the halves are separately callable: `SetClaim`, then `BringUpIPs`.
 - **`RemoveActiveIPs` brings nothing down.** It is bookkeeping, called by the release pass which
   has already done the network work. That asymmetry is the rule, not an inconsistency.
 - **`Member` owns its own fields.** `internal/server` cannot lock a member and edit it, because

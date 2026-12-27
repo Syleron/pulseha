@@ -71,7 +71,7 @@ func TestRemoveMemberRedistributesTheAddressesItHeld(t *testing.T) {
 }
 
 // The redistribution path read len(node.ActiveIPs), node.Capacity and
-// member.Status without the member lock, while AddActiveIPs and the health check
+// member.Status without the member lock, while claimActiveIPs and the health check
 // loop write all three under it. Run the two against each other so -race has
 // something to catch; without the fix this reports a data race on every run.
 func TestRedistributeIPsSnapshotsMemberStateUnderLock(t *testing.T) {
