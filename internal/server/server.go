@@ -6250,6 +6250,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// entry carries none at all — same nil-versus-empty rule as the groups
 		// above, for the same reason.
 		localNodeID, _ := s.config.GetLocalNodeUUID()
+		reassertOwnMaintenance := false
 		for nodeID, existing := range s.config.Nodes {
 			if existing == nil {
 				continue
@@ -6288,8 +6289,10 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					nIncoming.IPGroups[iface] = gg
 				}
 			}
-			// Always use the local daemon's maintenance state — peers cannot override it in either direction
+			// Always use the local daemon's maintenance state — peers cannot override it in either
+			// direction — and publish it when the sender held another: see below.
 			if nodeID == localNodeID {
+				reassertOwnMaintenance = nIncoming.Maintenance != existing.Maintenance
 				nIncoming.Maintenance = existing.Maintenance
 			}
 		}
@@ -6374,7 +6377,11 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			s.logger.Info("CONFIG_SYNC: publishing this node's witness_address and role, which the adopted config carried differently",
 				"sender", senderID, "adopted_version", incomingStamp.version, "adopted_origin", incomingStamp.origin)
 		}
-		if reassertOwnID || reassertOwnCert || reassertOwnWitness {
+		if reassertOwnMaintenance {
+			s.logger.Info("CONFIG_SYNC: publishing this node's maintenance flag, which the adopted config carried differently",
+				"sender", senderID, "adopted_version", incomingStamp.version, "adopted_origin", incomingStamp.origin)
+		}
+		if reassertOwnID || reassertOwnCert || reassertOwnWitness || reassertOwnMaintenance {
 			s.markConfigDirty()
 		}
 
@@ -6882,7 +6889,7 @@ func (s *Server) ReadConfig(ctx context.Context, req *rpc.ReadConfigRequest) (*r
 // When called via the CLI service (pulsectl), it may target any node:
 //   - Local node: handled directly.
 //   - Remote node: forwarded to the target via the inter-node Server.SetMaintenance RPC so
-//     the target manages its own state and persists the flag in its own config.
+//     the target manages its own state, and publishes the flag to every node's config.
 //
 // When called via the Server service (inter-node forward), req.NodeId is always the local
 // node so it is handled as a local operation.
@@ -6964,6 +6971,10 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 	if err != nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: "remote SetMaintenance failed: " + err.Error()}, nil
 	}
+	if !resp.Success {
+		// It refused, so nothing about it changed and there is nothing to record.
+		return resp, nil
+	}
 
 	// Reflect the state change in our local member list so status is correct here too
 	if member := s.memberList.GetMemberByID(targetID); member != nil {
@@ -6991,8 +7002,39 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 	return resp, nil
 }
 
+// publishOwnMaintenance records whether this node is in maintenance and sends that to
+// the cluster as a new config version. The flag is node-owned but is part of the config
+// every node holds and fingerprints, so saving it only here leaves the others
+// disagreeing with this node for good.
+//
+// Published even when the value is the one already held: the peers may still hold the
+// other one from a build that never sent it, and repeating the command is how an
+// operator puts that right.
+func (s *Server) publishOwnMaintenance(localID string, enable bool) {
+	s.Lock()
+	defer s.Unlock()
+	node := s.config.Nodes[localID]
+	if node == nil {
+		return
+	}
+	node.Maintenance = enable
+	if err := s.config.Save(); err != nil {
+		s.logger.Warn("Maintenance: failed to persist the maintenance flag", "maintenance", enable, "error", err)
+	}
+	s.markConfigDirty()
+}
+
 // setMaintenanceLocal enters or exits maintenance on the local node.
+//
+// The flag changes before the status does, in both directions. ConfigSync settles this
+// node's status by the flag, so a sync landing between the two then agrees with the
+// change instead of undoing it.
 func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable bool) (*rpc.SetMaintenanceResponse, error) {
+	// See AddIPToGroup for the gate (#123).
+	if err := s.awaitConfigCurrent(ctx); err != nil {
+		return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
+	}
+
 	member := s.memberList.GetMemberByID(localID)
 	if member == nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: "local node not found in member list"}, nil
@@ -7002,6 +7044,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 		currentStatus := member.GetStatus()
 
 		if currentStatus == membership.StatusMaintenance {
+			s.publishOwnMaintenance(localID, true)
 			return &rpc.SetMaintenanceResponse{Success: true, Message: "node is already in maintenance mode"}, nil
 		}
 
@@ -7040,17 +7083,9 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 			}
 		}
 
+		s.publishOwnMaintenance(localID, true)
 		if err := member.EnterMaintenance(); err != nil {
 			return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
-		}
-
-		s.Lock()
-		if node := s.config.Nodes[localID]; node != nil {
-			node.Maintenance = true
-		}
-		s.Unlock()
-		if err := s.config.Save(); err != nil {
-			s.logger.Warn("Maintenance: failed to persist maintenance flag", "error", err)
 		}
 
 		states := getStatusMap()
@@ -7065,17 +7100,9 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 	}
 
 	// Exit maintenance
+	s.publishOwnMaintenance(localID, false)
 	if err := member.ExitMaintenance(); err != nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
-	}
-
-	s.Lock()
-	if node := s.config.Nodes[localID]; node != nil {
-		node.Maintenance = false
-	}
-	s.Unlock()
-	if err := s.config.Save(); err != nil {
-		s.logger.Warn("Maintenance: failed to clear maintenance flag", "error", err)
 	}
 
 	states := getStatusMap()

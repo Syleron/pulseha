@@ -330,17 +330,25 @@ func (s *Server) EnforceIdentityGuard() {
 // releaseIdentityGuard returns the node to passive, but only if this guard is
 // what put it in maintenance.
 //
-// The flag is the whole of it: an operator who deliberately put this node into
-// maintenance must not have it undone by a certificate check that happens to be
-// satisfied.
+// An operator who deliberately put this node into maintenance must not have it undone
+// by a certificate check that happens to be satisfied. Theirs is in the config and the
+// guard's never is, which tells the two apart when both apply.
 func (s *Server) releaseIdentityGuard() {
 	if !s.identityGuardHeld {
 		return
 	}
 	s.identityGuardHeld = false
 
-	localID, err := s.currentConfig().GetLocalNodeUUID()
+	cfg := s.currentConfig()
+	localID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
+		return
+	}
+	s.RLock()
+	node := cfg.Nodes[localID]
+	asked := node != nil && node.Maintenance
+	s.RUnlock()
+	if asked {
 		return
 	}
 	if member := s.memberList.GetMemberByID(localID); member != nil &&
