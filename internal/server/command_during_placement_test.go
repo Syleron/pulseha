@@ -23,6 +23,10 @@ func (p *busyPeer) BringUpIP(context.Context, *rpc.UpIpRequest) (*rpc.UpIpRespon
 	return &rpc.UpIpResponse{Success: true}, nil
 }
 
+func (p *busyPeer) CoordinateRemoval(context.Context, *rpc.CoordinateRemovalRequest) (*rpc.CoordinateRemovalResponse, error) {
+	return &rpc.CoordinateRemovalResponse{Success: true}, nil
+}
+
 // Found in review. The list lock used to make these wait for the coordinator to finish
 // sharing addresses out. Run in the middle of it, `group remove-ip` found the address not
 // there yet and reported success, and it then came up, in no group, where nothing would
@@ -35,6 +39,10 @@ func TestCommandsWaitForAPlacementAndHealthChecksDoNot(t *testing.T) {
 		},
 		"unassign": func(s *Server) bool {
 			r, err := s.UnassignGroupFromNode(t.Context(), &rpc.UnassignGroupRequest{GroupName: "group", NodeId: "a", Interface: "none0"})
+			return err == nil && r.Success
+		},
+		"leave": func(s *Server) bool {
+			r, err := s.Leave(t.Context(), &rpc.LeaveRequest{NodeId: "a"})
 			return err == nil && r.Success
 		},
 		"demote": func(s *Server) bool {
