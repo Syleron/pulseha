@@ -8567,20 +8567,28 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 	// Apply locally via the same path to ensure consistency
 	_, _ = s.ConfigSync(context.Background(), &rpc.ConfigSyncRequest{Config: enhancedBytes})
 
-	// Broadcast to peers best-effort using connection pool
+	// Broadcast to peers best-effort using connection pool. All at once: the
+	// health-check pass waits for this, twice when a member goes, and one peer that is
+	// down costs the full 2s. Waited for, so a peer never gets two of them out of order.
+	var peers sync.WaitGroup
 	for peerID, node := range s.config.Nodes {
 		if peerID == localID {
 			continue
 		}
-		remoteClient, err := s.getPeerClient(peerID, node)
-		if err != nil {
-			// Connection failed, skip this peer
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = remoteClient.Server().ConfigSync(ctx, &rpc.ConfigSyncRequest{Config: enhancedBytes})
-		cancel()
+		peers.Add(1)
+		go func(peerID string, node *config.Node) {
+			defer peers.Done()
+			remoteClient, err := s.getPeerClient(peerID, node)
+			if err != nil {
+				// Connection failed, skip this peer
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = remoteClient.Server().ConfigSync(ctx, &rpc.ConfigSyncRequest{Config: enhancedBytes})
+		}(peerID, node)
 	}
+	peers.Wait()
 	return nil
 }
 

@@ -18,8 +18,9 @@ address, and leaves it alone when it cannot
 
 The Witness never serves, never votes and is never counted: a pair with a Witness is still a
 pair. A Witness that is down, unreachable or not yet trusted changes nothing — the cluster
-behaves as it would without one. A failover takes up to 0.3 seconds longer while the Witness is
-switched off, and up to 2 seconds longer if it has only just gone, or if its daemon has frozen.
+behaves as it would without one, only slightly slower to fail over. With one-second health checks
+on the Docker rig, a failover took 8.5 to 11 seconds with no Witness configured, 9 to 12.5 with one
+that had been switched off, and 13 when the Witness was lost at the same moment as the node.
 
 **It only settles a broken cluster link if it can reach both nodes some other way.** Each node
 has one `bind_address`, which is the heartbeat path. If the Witness reaches the nodes only on

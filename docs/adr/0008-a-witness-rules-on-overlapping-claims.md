@@ -116,6 +116,9 @@ Two consequences of that are easy to undo by accident:
   for 0.3s, before asking. That only ever skips the question. A connection accepted is not an
   answer, the question keeps its full time whenever it is asked, and one lost packet does not make a
   Witness down. A Witness whose daemon is frozen still accepts connections, and still costs the 2s.
+  That is the promotion alone. The health check asks every member at once, and the state broadcast
+  goes to every peer at once, because one after another a dead Witness delayed noticing that the
+  Active had died, by about 5s in all.
 
 ## Fencing must not open the dark window it was meant to close
 
