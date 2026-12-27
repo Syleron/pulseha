@@ -18,11 +18,11 @@ import (
 func TestAnnounceIsDebounced(t *testing.T) {
 	s := &Server{logger: log.New(io.Discard)}
 
-	if !s.allowAnnounce() {
+	if !s.allowAnnounce(time.Time{}) {
 		t.Fatal("expected the first announcement to be allowed")
 	}
 	for i := 0; i < 5; i++ {
-		if s.allowAnnounce() {
+		if s.allowAnnounce(time.Time{}) {
 			t.Errorf("announcement %d was allowed inside the debounce window", i+2)
 		}
 	}
@@ -33,7 +33,7 @@ func TestAnnounceIsDebounced(t *testing.T) {
 	s.lastAnnounce = time.Now().Add(-announceDebounceInterval - time.Second)
 	s.announceMu.Unlock()
 
-	if !s.allowAnnounce() {
+	if !s.allowAnnounce(time.Time{}) {
 		t.Error("expected an announcement to be allowed once the window elapsed")
 	}
 }
@@ -48,5 +48,25 @@ func TestAnnounceDebounceWindowIsSane(t *testing.T) {
 	if announceDebounceInterval > 2*time.Minute {
 		t.Errorf("announceDebounceInterval = %v, long enough to swallow a genuine second demotion",
 			announceDebounceInterval)
+	}
+}
+
+// The limit assumes this node's announcement was the last. Once another node has held the
+// addresses since, its bring-up announced them after, and dropping this one leaves the
+// segment following a node that has let them go.
+func TestAnAnnouncementAfterAnotherHolderIsNotDebounced(t *testing.T) {
+	s := &Server{logger: log.New(io.Discard)}
+	if !s.allowAnnounce(time.Time{}) {
+		t.Fatal("expected the first announcement to be allowed")
+	}
+
+	if s.allowAnnounce(s.lastAnnounce.Add(-time.Second)) {
+		t.Error("announced again for a holder from before the last announcement")
+	}
+	if !s.allowAnnounce(time.Now().Add(time.Millisecond)) {
+		t.Fatal("suppressed although another node held the addresses since the last announcement")
+	}
+	if s.allowAnnounce(time.Time{}) {
+		t.Error("an announcement that was let through did not start the window again")
 	}
 }

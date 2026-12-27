@@ -262,7 +262,7 @@ type Server struct {
 	// Test seams, nil in production: all three touch the interfaces.
 	demoteSelf   func(ctx context.Context) error
 	releaseSelf  func(ctx context.Context, addrs []string) error
-	announceSelf func(nodeID string) error
+	announceSelf func(nodeID string, contestedAt time.Time) error
 	// Rate limiting for refresh calls
 	lastRefresh      time.Time
 	leaderLeaseUntil time.Time
@@ -8135,23 +8135,28 @@ func bringUpTimeoutFor(ipCount int) time.Duration {
 // health-check jitter.
 //
 // One announcement is all a stale ARP cache needs, so suppressing the repeats inside the window
-// costs nothing the first one did not already buy.
+// costs nothing the first one did not already buy -- as long as this node's was the last. It
+// stops being that when a peer promotes, because its bring-up announces the same addresses; see
+// allowAnnounce.
 const announceDebounceInterval = 30 * time.Second
 
-// allowAnnounce reports whether enough time has passed since the last re-announcement, and
-// records this one when it says yes.
+// allowAnnounce reports whether a re-announcement should be made now, and records it when it
+// says yes: enough time has passed since the last one, or another node may have held the
+// addresses since.
 //
-// Applied to every caller rather than only to the demotion detector. Consolidation is rare
-// enough that it will not be suppressed in practice, and if it is, the only way that happens
-// is that something announced these same addresses from this same node moments earlier — so
-// the segment already holds what the suppressed announcement would have told it.
-func (s *Server) allowAnnounce() bool {
+// The second half is not an optimisation. The window alone dropped the one announcement a
+// healed partition depends on whenever this node had announced for some other reason in the
+// 30s before: the peer had promoted, and announced, in between, so the segment followed the
+// node that had just let the addresses go. contestedAt is zero when the caller has no sign of
+// another holder, which leaves a flapping peer to the window.
+func (s *Server) allowAnnounce(contestedAt time.Time) bool {
 	s.announceMu.Lock()
 	defer s.announceMu.Unlock()
 
 	now := time.Now()
 	if !s.lastAnnounce.IsZero() &&
-		now.Sub(s.lastAnnounce) < announceDebounceInterval {
+		now.Sub(s.lastAnnounce) < announceDebounceInterval &&
+		!contestedAt.After(s.lastAnnounce) {
 		return false
 	}
 	s.lastAnnounce = now
@@ -8216,13 +8221,15 @@ func (s *Server) announcePlan(nodeID string) (map[string][]string, error) {
 // Best effort by construction. Every address is up either way; failing to announce leaves the
 // pre-existing dark window rather than creating one, so failures are reported and the
 // remaining interfaces are still attempted.
-func (s *Server) AnnounceNodeIPs(nodeID string) error {
+//
+// contestedAt is the last moment another node may have held these addresses, or zero.
+func (s *Server) AnnounceNodeIPs(nodeID string, contestedAt time.Time) error {
 	// Debounced here rather than at each caller, because the trigger that drives most of
 	// these has to accept a peer arriving from Unknown — which is what a healed partition
 	// produces and also what a merely slow peer produces (defects #2/#26). Unbounded, a
 	// flapping peer re-places and re-announces the whole group on every flap: on the
 	// 201-address topology that is #4's per-address arping cost paid on health-check jitter.
-	if !s.allowAnnounce() {
+	if !s.allowAnnounce(contestedAt) {
 		s.logger.Debug("ANNOUNCE: suppressed, one was made within the debounce window",
 			"node_id", nodeID, "interval", announceDebounceInterval)
 		return nil

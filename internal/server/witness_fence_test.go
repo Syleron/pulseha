@@ -31,7 +31,7 @@ func newSplitPair(t *testing.T) *splitPair {
 			s.memberList.GetMemberByID(id).SetClaim(membership.Claim{Status: membership.StatusPassive})
 			return nil
 		}
-		s.announceSelf = func(string) error { p.announced[id]++; return nil }
+		s.announceSelf = func(string, time.Time) error { p.announced[id]++; return nil }
 	}
 	p.a.memberList.GetMemberByID("b").SetStatus(membership.StatusUnknown)
 	p.b.memberList.GetMemberByID("a").SetStatus(membership.StatusUnknown)
@@ -114,4 +114,27 @@ func silenceWitness(t *testing.T, s *Server) {
 	t.Helper()
 	s.config.Nodes["c"].WitnessAddress = freeAddr(t)
 	s.dropWitnessClients(func(string) bool { return true })
+}
+
+// The keeper's re-announcement is made even if it announced moments before the Ruling:
+// the loser held the address, and announced it, since.
+func TestARulingsReannouncementIsNotDebounced(t *testing.T) {
+	p := newSplitPair(t)
+	announced := 0
+	p.b.announceSelf = func(_ string, contestedAt time.Time) error {
+		if p.b.allowAnnounce(contestedAt) {
+			announced++
+		}
+		return nil
+	}
+	if !p.b.allowAnnounce(time.Time{}) {
+		t.Fatal("expected the first announcement to be allowed")
+	}
+
+	p.b.witnessLoopTick()
+	p.a.witnessLoopTick()
+	p.b.witnessLoopTick()
+	if announced != 1 {
+		t.Errorf("the keeper re-announced %d times after the release, want 1", announced)
+	}
 }

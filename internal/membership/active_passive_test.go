@@ -52,7 +52,9 @@ type stubServer struct {
 	// IPs, and announceFails makes that request fail. Ordering against demoted
 	// matters: an announcement that lands before the demotions is the last word on
 	// nothing, because the demoted node's own bring-up already announced later.
-	announced     []string
+	announced []string
+	// contestedAt is what each of those was told about another holder.
+	contestedAt   []time.Time
 	heldBack      map[string]bool
 	announceFails bool
 
@@ -150,11 +152,12 @@ func (s *stubServer) MakePassive(ctx context.Context, req *rpc.MakePassiveReques
 // cluster with no Witness.
 func (s *stubServer) WitnessHeldBack() map[string]bool { return s.heldBack }
 
-func (s *stubServer) AnnounceNodeIPs(nodeID string) error {
+func (s *stubServer) AnnounceNodeIPs(nodeID string, contestedAt time.Time) error {
 	if s.announceFails {
 		return errors.New("announce failed")
 	}
 	s.announced = append(s.announced, nodeID)
+	s.contestedAt = append(s.contestedAt, contestedAt)
 	s.sequence = append(s.sequence, "announce:"+nodeID)
 	return nil
 }

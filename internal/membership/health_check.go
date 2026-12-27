@@ -71,8 +71,10 @@ type ServerReference interface {
 	// Demotion orchestration; releases every group IP the node could host
 	MakePassive(ctx context.Context, req *rpc.MakePassiveRequest) (*rpc.MakePassiveResponse, error)
 	// Re-announcement of the addresses a node is configured to hold, for when the
-	// segment's idea of who owns them has gone stale without any address moving
-	AnnounceNodeIPs(nodeID string) error
+	// segment's idea of who owns them has gone stale without any address moving.
+	// contestedAt is the last moment another node may have held them, zero when
+	// there is no sign that one did; see the method for what turns on it.
+	AnnounceNodeIPs(nodeID string, contestedAt time.Time) error
 	// Re-broadcast of the current config, for the periodic reconcile below
 	RequestConfigReconcile()
 	// The addresses in plan, node id to addresses, that another host still answers
@@ -156,10 +158,10 @@ type HealthChecker struct {
 	stopChan    chan struct{}
 	stopOnce    sync.Once // Ensure we only close stopChan once
 	logger      *log.Logger
-	// lastPeerStatuses is the previous pass's view of every OTHER member, so a status
+	// lastPeerViews is the previous pass's view of every OTHER member, so a status
 	// change can be detected regardless of which node originated it. Only read and
-	// written from the health-check goroutine, under the same lock as the pass.
-	lastPeerStatuses map[string]MemberStatus
+	// written from the reconciliation pass, of which one runs at a time.
+	lastPeerViews map[string]peerView
 
 	// ready and stopped are atomic rather than plain fields under the health
 	// checker's own RWMutex, because IsRunning is read from a caller that already
@@ -1097,22 +1099,33 @@ func (h *HealthChecker) makePassiveTimeout() time.Duration {
 	return DemotionTimeoutFor(total)
 }
 
-// enforceSingleActive keeps the active-passive invariant that at most one node
-// is Active. Consolidating only when the mode changes cannot hold it: anything
-// that promotes a node afterwards — a late BringUpIP reaching a peer that still
-// believes the cluster is active-active, an election racing the switch — leaves
-// two Actives, and in active-passive every Active expects *all* the group IPs
-// on its interfaces, so the two ARP-fight over every floating IP. Checking each
-// cycle means such a promotion is undone on the next one.
+// peerView is what a reconciliation pass saw of one peer.
+type peerView struct {
+	status MemberStatus
+	// at is that pass, and answeredAt the last one that saw the peer in any status
+	// but Unknown; zero if none has.
+	at, answeredAt time.Time
+}
+
+// peerCouldPromoteAfter is how long a peer has to have been out of sight before it
+// may have promoted itself meanwhile.
 //
-// Only the coordinator acts, so peers can't issue conflicting demotions, and
-// the survivor is ConsolidationTarget — the same choice SetMode makes — so the
-// decision is stable across cycles and nodes. Demotion goes through the
-// MakePassive RPC because that releases every group IP the node could host
-// rather than only the ones recorded against it: a node promoted by election
-// holds them all while its ActiveIPs is still empty.
-//
-// Returns true if any node was demoted.
+// A peer that loses this node has to notice, dial it and wait out that dial, 3s,
+// before it promotes. A peer that was only slow to answer one check is back in about
+// 4s, the check's own 2s deadline included.
+const peerCouldPromoteAfter = 5 * time.Second
+
+// contestedAt is the last moment a peer now unable to hold floating IPs may have held
+// them, going by the pass before: when it was last seen Active, or last out of sight if
+// that lasted long enough for it to have promoted. Zero when there is no sign it did.
+func (v peerView) contestedAt(now time.Time) time.Time {
+	if v.status == StatusActive ||
+		(v.status == StatusUnknown && now.Sub(v.answeredAt) >= peerCouldPromoteAfter) {
+		return v.at
+	}
+	return time.Time{}
+}
+
 // announceOnPeerDemotion re-announces this node's floating IPs when a peer stops being able to
 // hold them, so the segment stops pointing at a node that has just let them go.
 //
@@ -1155,10 +1168,12 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 		return
 	}
 
-	previous := h.lastPeerStatuses
-	current := make(map[string]MemberStatus, len(members))
+	now := time.Now()
+	previous := h.lastPeerViews
+	current := make(map[string]peerView, len(members))
 
 	localIsActive := false
+	var contestedAt time.Time
 	demoted := make([]string, 0, 1)
 
 	for id, member := range members {
@@ -1170,7 +1185,12 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 			localIsActive = status == StatusActive
 			continue
 		}
-		current[id] = status
+		prev, seen := previous[id]
+		view := peerView{status: status, at: now, answeredAt: prev.answeredAt}
+		if status != StatusUnknown {
+			view.answeredAt = now
+		}
+		current[id] = view
 
 		if status != StatusPassive && status != StatusMaintenance {
 			continue
@@ -1178,12 +1198,15 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 		// A peer present in the previous view under a different status is the edge. A peer
 		// not in it at all is this node's first pass, where there is no transition to react
 		// to and announcing would fire on every daemon start.
-		if prev, seen := previous[id]; seen && prev != status {
+		if seen && prev.status != status {
 			demoted = append(demoted, id)
+			if at := prev.contestedAt(now); at.After(contestedAt) {
+				contestedAt = at
+			}
 		}
 	}
 
-	h.lastPeerStatuses = current
+	h.lastPeerViews = current
 
 	if len(demoted) == 0 || !localIsActive {
 		return
@@ -1191,7 +1214,7 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 
 	h.logger.Info("ACTIVE_CHECK: peer can no longer hold floating IPs, re-announcing",
 		"demoted_peers", demoted)
-	if err := h.server.AnnounceNodeIPs(localID); err != nil {
+	if err := h.server.AnnounceNodeIPs(localID, contestedAt); err != nil {
 		// The addresses are up here either way; a failed announcement leaves the stale ARP
 		// entries rather than creating a new fault, so the pass continues.
 		h.logger.Error("ACTIVE_CHECK: failed to re-announce floating IPs after a peer was demoted",
@@ -1199,6 +1222,22 @@ func (h *HealthChecker) announceOnPeerDemotion(members map[string]*Member) {
 	}
 }
 
+// enforceSingleActive keeps the active-passive invariant that at most one node
+// is Active. Consolidating only when the mode changes cannot hold it: anything
+// that promotes a node afterwards — a late BringUpIP reaching a peer that still
+// believes the cluster is active-active, an election racing the switch — leaves
+// two Actives, and in active-passive every Active expects *all* the group IPs
+// on its interfaces, so the two ARP-fight over every floating IP. Checking each
+// cycle means such a promotion is undone on the next one.
+//
+// Only the coordinator acts, so peers can't issue conflicting demotions, and
+// the survivor is ConsolidationTarget — the same choice SetMode makes — so the
+// decision is stable across cycles and nodes. Demotion goes through the
+// MakePassive RPC because that releases every group IP the node could host
+// rather than only the ones recorded against it: a node promoted by election
+// holds them all while its ActiveIPs is still empty.
+//
+// Returns true if any node was demoted.
 func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 	if cycles, _ := h.reconcileCounters(); cycles < reconcileGraceCycles || h.server == nil {
 		return false
@@ -1296,7 +1335,10 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 	// the same order as the single MakePassive above it, and this pass already runs
 	// server calls of that length under the health-checker lock — see #79 for why the
 	// lock held across them is a known and separately-tracked problem.
-	if err := h.server.AnnounceNodeIPs(target.ID); err != nil {
+	//
+	// Contested as of now: the node just demoted held these addresses until this
+	// moment, so whatever the target announced earlier is no longer the last word.
+	if err := h.server.AnnounceNodeIPs(target.ID, time.Now()); err != nil {
 		// The addresses are up on the target either way; this leaves the stale ARP
 		// entries in place rather than creating a new fault, so the pass continues.
 		h.logger.Error("ACTIVE_CHECK: failed to re-announce floating IPs after consolidation",

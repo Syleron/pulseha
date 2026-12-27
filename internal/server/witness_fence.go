@@ -461,12 +461,14 @@ func (s *Server) demoteForRuling(ctx context.Context, localID string) error {
 	return nil
 }
 
+// reannounce announces what a Ruling left this node with. Contested as of now: the
+// loser held the addresses until its release, which is what this follows.
 func (s *Server) reannounce(localID string) {
 	announce := s.AnnounceNodeIPs
 	if s.announceSelf != nil {
 		announce = s.announceSelf
 	}
-	if err := announce(localID); err != nil {
+	if err := announce(localID, time.Now()); err != nil {
 		s.logger.Warn("WITNESS: re-announcement failed", "error", err)
 	}
 }

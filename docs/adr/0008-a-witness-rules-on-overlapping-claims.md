@@ -127,7 +127,8 @@ Two consequences of that are easy to undo by accident:
   with an age-out in case the Witness disappears in between. ADR-0002 measured why: clients
   follow whoever announced last, and the winner, having held the address throughout, would
   otherwise announce nothing. The health-check re-announcement cannot cover this, because the
-  winner cannot see its peer.
+  winner cannot see its peer. It is made however recently the winner last announced: the 30s limit
+  on re-announcements holds only while nobody else has held the addresses since.
 - **The Witness goes on sending a Ruling after the contest ends, marked settled.** Whichever
   node asks first acts first: if the loser asks, releases, and only then does the keeper ask,
   the keeper sees no overlap and so no Ruling, and would never re-announce what it kept. A
