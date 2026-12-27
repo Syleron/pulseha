@@ -18,7 +18,7 @@ func newWitnessMember(id string, status MemberStatus) *Member {
 
 // Whatever anyone writes, a Witness is Witness or Unknown and holds nothing.
 // This is "a peer cannot override it in either direction", held at the one place
-// status is written (ADR-0006).
+// status is written (ADR-0008).
 func TestAWitnessIsOnlyEverWitnessOrUnknown(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -145,7 +145,7 @@ func TestDecisionPathsNeverSeeTheWitness(t *testing.T) {
 
 // An address is orphaned when no node this one can see holds it. What the
 // Witness says a peer is still serving is only cut off from here, and taking it
-// would make an overlap for the Witness to rule on (ADR-0006).
+// would make an overlap for the Witness to rule on (ADR-0008).
 func TestRedistributionLeavesWhatTheWitnessSaysIsServed(t *testing.T) {
 	cfg := newAATestConfig(map[string][]string{"group1": {"10.0.0.1/24", "10.0.0.2/24"}})
 	cfg.Pulse.FailOverLimit = 10000

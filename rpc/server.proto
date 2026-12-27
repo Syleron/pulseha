@@ -119,7 +119,7 @@ message JoinRequest {
     string tls_cert = 6;
     // Joins as the cluster's Witness: a member that never serves and is never
     // counted. Fixed for the node's lifetime -- there is no RPC that changes it
-    // afterwards (docs/adr/0006-a-witness-rules-on-overlapping-claims.md).
+    // afterwards (docs/adr/0008-a-witness-rules-on-overlapping-claims.md).
     bool witness = 7;
     // The version of the Witness protocol the joiner understands; 0 from a build
     // that predates it. Such a build may not join a cluster that has a Witness:
@@ -186,7 +186,7 @@ enum MemberStatusEnum {
     // PASSIVE leaves it out without having been told about it. A Witness that
     // stops answering reads UNKNOWN like any member; the role itself travels as
     // Member.witness, which is what a consumer reads to tell the two apart
-    // (docs/adr/0006-a-witness-rules-on-overlapping-claims.md).
+    // (docs/adr/0008-a-witness-rules-on-overlapping-claims.md).
     MEMBER_STATUS_WITNESS = 6;
 }
 
@@ -728,7 +728,7 @@ message RequestVoteResponse {
 
 // Witness Report
 // -----------------------------------------------------------------------------
-// docs/adr/0006-a-witness-rules-on-overlapping-claims.md. A node that cannot see
+// docs/adr/0008-a-witness-rules-on-overlapping-claims.md. A node that cannot see
 // its peer asks the Witness what it can see; the Witness asks the peer, there and
 // then, and reports the answer or that none came. Nothing in a report is a
 // recollection: a peer is visible only if it answered a round-trip made for the

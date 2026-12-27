@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -21,7 +22,7 @@ import (
 // The Witness listener: a second listener, on the node's witness_address, that
 // serves one RPC -- WitnessReport -- over TLS whatever tls_mode says, to a
 // certificate the cluster names and only as the node that certificate belongs
-// to (ADR-0006).
+// to (ADR-0008).
 //
 // Separate from the cluster listener rather than a second address on it,
 // because the two answer different questions over different networks. The
@@ -132,7 +133,7 @@ func (s *Server) authoriseWitnessPath(ctx context.Context, req interface{},
 // witnessPathClient is how this node reaches id on the Witness path: on its
 // witness_address, over TLS verified to be id itself, when it declares one; on
 // its bind_address under the cluster's own terms when it does not, which is the
-// heartbeat path and the weaker topology (ADR-0006).
+// heartbeat path and the weaker topology (ADR-0008).
 //
 // A declared address is never fallen back from. If it cannot be reached, or its
 // certificate does not check out, the answer is that the Witness path is
@@ -143,10 +144,13 @@ func (s *Server) witnessPathClient(id string, node config.Node) (*client.Client,
 	if addr == "" {
 		return s.getPeerClient(id, &node)
 	}
-	key := id + "|" + addr
+	key := witnessClientKey(id, addr)
 
 	s.witnessClientsMu.Lock()
 	defer s.witnessClientsMu.Unlock()
+	if s.witnessClientsOver {
+		return nil, errors.New("the server has stopped")
+	}
 	if c := s.witnessClients[key]; c != nil && c.Connection != nil {
 		return c, nil
 	}
@@ -171,6 +175,42 @@ func (s *Server) witnessPathClient(id string, node config.Node) (*client.Client,
 	}
 	s.witnessClients[key] = c
 	return c, nil
+}
+
+func witnessClientKey(id, addr string) string { return id + "|" + addr }
+
+// pruneWitnessClients closes the connections to members that have left, or are
+// reached somewhere else now.
+func (s *Server) pruneWitnessClients(cfg *config.Config) {
+	wanted := make(map[string]bool)
+	cfg.Lock()
+	for id, node := range cfg.Nodes {
+		if node != nil {
+			wanted[witnessClientKey(id, strings.TrimSpace(node.WitnessAddress))] = true
+		}
+	}
+	cfg.Unlock()
+	s.dropWitnessClients(func(key string) bool { return !wanted[key] })
+}
+
+func (s *Server) dropWitnessClients(drop func(key string) bool) {
+	s.witnessClientsMu.Lock()
+	defer s.witnessClientsMu.Unlock()
+	for key, c := range s.witnessClients {
+		if drop(key) {
+			c.Close()
+			delete(s.witnessClients, key)
+		}
+	}
+}
+
+// closeWitnessClients is for Stop. A Report being answered, or a tick already
+// under way, can still ask for a connection after it, and gets none.
+func (s *Server) closeWitnessClients() {
+	s.witnessClientsMu.Lock()
+	s.witnessClientsOver = true
+	s.witnessClientsMu.Unlock()
+	s.dropWitnessClients(func(string) bool { return true })
 }
 
 // validWitnessAddress checks a witness_address before it is written: empty to

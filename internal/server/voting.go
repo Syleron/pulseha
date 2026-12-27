@@ -38,7 +38,7 @@ func (s *Server) voteConfig() (*config.Config, error) {
 	return &cfg, err
 }
 
-// votingMembers is the electorate, which never includes the Witness (ADR-0006).
+// votingMembers is the electorate, which never includes the Witness (ADR-0008).
 func votingMembers(cfg *config.Config) []string {
 	return config.CountedNodeIDs(cfg.Nodes)
 }

@@ -113,10 +113,5 @@ func TestTheReannouncementAgesOut(t *testing.T) {
 func silenceWitness(t *testing.T, s *Server) {
 	t.Helper()
 	s.config.Nodes["c"].WitnessAddress = freeAddr(t)
-	s.witnessClientsMu.Lock()
-	for k, c := range s.witnessClients {
-		c.Close()
-		delete(s.witnessClients, k)
-	}
-	s.witnessClientsMu.Unlock()
+	s.dropWitnessClients(func(string) bool { return true })
 }

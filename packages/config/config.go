@@ -209,7 +209,7 @@ type Node struct {
 	Maintenance bool                `json:"maintenance,omitempty"`
 	Capacity    int                 `json:"capacity,omitempty"` // Max floating IPs this node may host; 0 = unlimited
 	// Witness marks the cluster's Witness: a member that never serves and is
-	// never counted (docs/adr/0006-a-witness-rules-on-overlapping-claims.md).
+	// never counted (docs/adr/0008-a-witness-rules-on-overlapping-claims.md).
 	//
 	// A distinct field rather than a kind of Maintenance, because the two are
 	// opposites in the one way that matters here. Maintenance is temporary and
@@ -233,7 +233,7 @@ type Node struct {
 	TLSCert string `json:"tls_cert,omitempty"`
 	// WitnessAddress is where this node is reached on the Witness path, as
 	// host:port on the service network -- not the heartbeat path, which is the
-	// link whose failure the Witness is there to arbitrate (ADR-0006). Optional:
+	// link whose failure the Witness is there to arbitrate (ADR-0008). Optional:
 	// without it the Witness path falls back to bind_address and still settles a
 	// crashed or frozen node, but cannot tell a broken cluster link from a dead
 	// node.

@@ -5,7 +5,7 @@ them. That is deliberate: with no majority to appeal to, holding an address twic
 way to be sure it is held at all ([ADR-0002](adr/0002-two-node-availability-over-safety.md)).
 A **Witness** is a third box that ends that state when it can prove which node should keep the
 address, and leaves it alone when it cannot
-([ADR-0006](adr/0006-a-witness-rules-on-overlapping-claims.md)).
+([ADR-0008](adr/0008-a-witness-rules-on-overlapping-claims.md)).
 
 ## What it does, and what it does not
 
@@ -18,7 +18,8 @@ address, and leaves it alone when it cannot
 
 The Witness never serves, never votes and is never counted: a pair with a Witness is still a
 pair. A Witness that is down, unreachable or not yet trusted changes nothing — the cluster
-behaves as it would without one.
+behaves as it would without one. A failover takes up to 0.3 seconds longer while the Witness is
+switched off, and up to 2 seconds longer if it has only just gone, or if its daemon has frozen.
 
 **It only settles a broken cluster link if it can reach both nodes some other way.** Each node
 has one `bind_address`, which is the heartbeat path. If the Witness reaches the nodes only on

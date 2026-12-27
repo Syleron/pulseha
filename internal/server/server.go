@@ -233,7 +233,7 @@ type Server struct {
 	// server lock. Written by publishConvergenceLocked after every change to
 	// either field, and read by the Witness Report, which must answer while this
 	// node's own election path may be holding the lock -- an answer held up by it
-	// would read as "not visible" about a node that is alive (ADR-0006).
+	// would read as "not visible" about a node that is alive (ADR-0008).
 	published atomic.Pointer[convergence]
 
 	// witnessHistory is, on the Witness, what it last saw held without contest;
@@ -253,6 +253,10 @@ type Server struct {
 	witnessListenProblem string
 	witnessClientsMu     pulselock.Mutex
 	witnessClients       map[string]*client.Client
+	witnessClientsOver   bool // set by Stop; nothing is dialled after it
+	// witnessMisses is how many ticks in a row the Witness has not accepted a
+	// connection; see noteWitnessReach.
+	witnessMisses atomic.Int32
 	// demoteSelf, releaseSelf and announceSelf replace the local MakePassive,
 	// the active-active release and AnnounceNodeIPs when acting on a Ruling.
 	// Test seams, nil in production: all three touch the interfaces.
@@ -623,7 +627,7 @@ func (s *Server) Start() error {
 	s.logger.Debug("Initializing quorum manager...")
 	if s.quorumManager != nil {
 		// Counted nodes, not members: the member list holds the Witness, and a
-		// two-node cluster whose quorum manager counted it would be three (ADR-0006).
+		// two-node cluster whose quorum manager counted it would be three (ADR-0008).
 		s.config.Lock()
 		nodeCount := config.CountedNodeCount(s.config.Nodes)
 		s.config.Unlock()
@@ -916,6 +920,7 @@ func (s *Server) Stop() {
 
 	// Close all peer connections to prevent goroutine leak
 	s.closePeerClients()
+	s.closeWitnessClients()
 
 	// Swap out gRPC servers under a short lock, then stop outside lock to avoid deadlocks
 	var oldSrv *grpc.Server
@@ -1856,7 +1861,7 @@ func (s *Server) Promote(ctx context.Context, req *rpc.PromoteRequest) (*rpc.Pro
 		}, nil
 	}
 
-	// A Witness can never become Active, by any route, forced or not (ADR-0006).
+	// A Witness can never become Active, by any route, forced or not (ADR-0008).
 	if member.IsWitness() {
 		s.logger.Warn("PROMOTE: Rejecting - target is the Witness", "node_id", req.NodeId)
 		return &rpc.PromoteResponse{
@@ -2133,7 +2138,7 @@ func (s *Server) hasConfiguredPromotionMajority() bool {
 // canPromoteWithoutConfirmedRelease retains the operator recovery override.
 // Automatic elections never set forceDemote. A reachable but unresponsive
 // incumbent blocks both paths. An unreachable incumbent can still own its IPs,
-// which is what the Witness's answer is for (ADR-0006).
+// which is what the Witness's answer is for (ADR-0008).
 func canPromoteWithoutConfirmedRelease(peerStillAlive, haveQuorum, forceDemote bool, witness witnessAnswer) bool {
 	if peerStillAlive {
 		// The TC-6 rule: a peer that accepts a connection and never answers is
@@ -2145,7 +2150,7 @@ func canPromoteWithoutConfirmedRelease(peerStillAlive, haveQuorum, forceDemote b
 		// box holds the address while answering nobody, and only a takeover
 		// ends that. If it was only the daemon that froze and the box is still
 		// serving, the takeover duplicates the address, and the Ruling settles
-		// it once the daemon thaws (ADR-0006).
+		// it once the daemon thaws (ADR-0008).
 		return witness == witnessPeerNotVisible && (haveQuorum || forceDemote)
 	}
 	switch witness {
@@ -2926,7 +2931,7 @@ func (s *Server) CoordinateRemoval(ctx context.Context, req *rpc.CoordinateRemov
 	}
 	// The Witness is told about the removal like any member, since it holds the
 	// config too, but it is not part of the cluster's size and its
-	// acknowledgement is not part of the quorum (ADR-0006).
+	// acknowledgement is not part of the quorum (ADR-0008).
 	totalClusterSize := config.CountedNodeCount(s.config.Nodes)
 	removedIsCounted := !s.config.Nodes[req.NodeId].IsWitness()
 	for id, node := range s.config.Nodes {
@@ -5935,7 +5940,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 	// reach its peer a second-hand view of two Actives, which enforceSingleActive
 	// then settled by its own tie-break, against the Ruling. Measured on the rig:
 	// the incumbent demoted itself in the same second the Witness ruled for it.
-	// Its config is still taken like any member's (ADR-0006).
+	// Its config is still taken like any member's (ADR-0008).
 	fromWitness := s.senderIsWitness(senderID)
 	if fromWitness {
 		if incomingMemberStates != nil {
@@ -6107,7 +6112,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					incoming.TLSCert = mine.TLSCert
 					// Node-owned for the same reason, and published when it differs
 					// for the same reason too: only this node knows where it listens
-					// on the Witness path, and its role is fixed at join (ADR-0006).
+					// on the Witness path, and its role is fixed at join (ADR-0008).
 					// A build that predates the Witness drops both from any config it
 					// sends on, which would have the Witness counted as a node.
 					//
@@ -6894,7 +6899,7 @@ func (s *Server) SetMaintenance(ctx context.Context, req *rpc.SetMaintenanceRequ
 	}
 
 	// Maintenance and Witness are different things, and a Witness has nothing
-	// to drain: it serves nothing and is never eligible to (ADR-0006).
+	// to drain: it serves nothing and is never eligible to (ADR-0008).
 	s.config.Lock()
 	targetIsWitness := s.config.Nodes[targetID].IsWitness()
 	s.config.Unlock()
@@ -8455,7 +8460,7 @@ func (s *Server) closePeerClients() {
 // BroadcastClusterState broadcasts member states and convergence metadata to peers via ConfigSync
 func (s *Server) BroadcastClusterState(memberStates map[string]membership.MemberStatus, epoch int64, leaderID string, leases map[string]string) error {
 	// The Witness does not broadcast states: it never decides anyone's, and
-	// relaying them is how a cut-off node came to act on its peer's (ADR-0006).
+	// relaying them is how a cut-off node came to act on its peer's (ADR-0008).
 	// Receivers ignore them anyway; not sending them saves the traffic.
 	if s.senderIsWitness(s.localNodeIDForWitness()) {
 		return nil

@@ -29,7 +29,7 @@ func joinReplaces(req *rpc.JoinRequest, id string, node *config.Node) bool {
 // or "" when it can. Pure, so the rules can be tabled.
 //
 // The rules follow from a Witness being for a two-node cluster and nothing else
-// (ADR-0006):
+// (ADR-0008):
 //   - one Witness per cluster;
 //   - no Witness for a cluster of three or more, which has a majority to appeal
 //     to and is END-2325's territory;

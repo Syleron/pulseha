@@ -21,7 +21,7 @@ import (
 // themselves as leader under epochs they bumped independently, so the
 // broadcast leader would be whichever side changed its mind last -- the node
 // that promoted into the partition, not the one that served throughout
-// (ADR-0006, "the tie-break is history the Witness saw").
+// (ADR-0008, "the tie-break is history the Witness saw").
 type witnessHistory struct {
 	mu      pulselock.Mutex
 	elected string
@@ -149,7 +149,7 @@ func (h *witnessHistory) snapshot() (string, map[string]string) {
 // list, and the ruling covers every address. Active-active: two Actives is the
 // healthy state, and the conflict is an address in more than one Claim; each
 // such address is ruled on by itself, so a contender ruled against gives back
-// only what it took and keeps what it held before (ADR-0006).
+// only what it took and keeps what it held before (ADR-0008).
 //
 // The keeper is the historical holder when that holder is among the contenders,
 // and the lowest node ID otherwise -- which is only the case when the Witness has
@@ -303,10 +303,13 @@ func (s *Server) witnessLoopTick() {
 	localIsWitness := cfg.Nodes[localID].IsWitness()
 	mode := cfg.Pulse.Mode
 	cfg.Unlock()
+	s.pruneWitnessClients(cfg)
 	if localIsWitness {
 		s.observeForHistory(context.Background())
 		return
 	}
+
+	s.noteWitnessReach(cfg)
 
 	// A serving node that cannot see its peer is the one moment, besides a
 	// promotion, that asks the Witness. With the peer visible nobody asks, and

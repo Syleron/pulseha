@@ -1,6 +1,7 @@
 # A Witness ends a two-node partition by ruling on overlapping Claims
 
-**Status: accepted, not yet built (END-2631).**
+**Status: accepted, built (END-2631), verified on real daemons with the Docker rig
+(`docker/test/check-witness.py`, 2026-12-27).**
 
 ADR-0002 lets a partitioned two-node cluster serve from both nodes, because with no majority to
 appeal to, holding an address twice is the only way to be sure it is held at all. A **Witness**
@@ -108,6 +109,13 @@ Two consequences of that are easy to undo by accident:
   plaintext Ruling is a one-packet outage. ADR-0005's permissive phase exists to migrate links
   that already existed, and this one did not. A report that did not arrive over a verified
   channel from the configured Witness counts as no report.
+
+- **A Witness known to be down does not hold up a failover.** Asking one that is switched off costs
+  the whole 2s, on every promotion. So each node also opens and closes a connection to the Witness
+  on every tick, and after three failures in a row a promotion checks that it accepts a connection,
+  for 0.3s, before asking. That only ever skips the question. A connection accepted is not an
+  answer, the question keeps its full time whenever it is asked, and one lost packet does not make a
+  Witness down. A Witness whose daemon is frozen still accepts connections, and still costs the 2s.
 
 ## Fencing must not open the dark window it was meant to close
 

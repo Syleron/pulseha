@@ -135,7 +135,7 @@ type Member struct {
 	// witness is this member's role, copied from its config entry, and it is
 	// what keeps a Witness out of every decision whatever its status says. A
 	// Witness that is down is StatusUnknown, which several decision paths still
-	// consider, so the status alone cannot be the guard (ADR-0006). Read with
+	// consider, so the status alone cannot be the guard (ADR-0008). Read with
 	// IsWitness; written only from config, under mu.
 	witness bool
 }
@@ -146,7 +146,7 @@ type Member struct {
 // alone. The caller holds m.mu.
 //
 // It is also where a Witness's role is held: whatever is written, a Witness is
-// given only Witness or Unknown (admitLocked, ADR-0006). One write point, so one
+// given only Witness or Unknown (admitLocked, ADR-0008). One write point, so one
 // place for both rules.
 func (m *Member) setStatusLocked(s MemberStatus) {
 	s = m.admitLocked(s)

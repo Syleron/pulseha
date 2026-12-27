@@ -259,7 +259,7 @@ func printClusterStatus(status *client.ClusterStatus) error {
 // not trusted (it arbitrates nothing until every leg is verified), or down. A
 // member with no witness_address in a cluster that has a Witness is named too:
 // the Witness reaches it over the heartbeat path, and cannot settle the
-// cluster-link-only partition it exists for (ADR-0006).
+// cluster-link-only partition it exists for (ADR-0008).
 func witnessLine(m client.Member, all []client.Member) string {
 	if m.Witness {
 		switch {

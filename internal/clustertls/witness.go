@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-// The Witness path is TLS whatever tls_mode says (ADR-0006).
+// The Witness path is TLS whatever tls_mode says (ADR-0008).
 //
 // A Ruling can make a healthy node release its addresses, and the Witness is
 // reached on the service network, which far more than the cluster can reach. A

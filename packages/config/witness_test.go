@@ -7,7 +7,7 @@ import (
 
 // The Witness is configured like any node and counted like none. A two-node
 // cluster with a Witness has to read as two everywhere quorum is decided, or the
-// two-node path ADR-0002 depends on switches off (ADR-0006).
+// two-node path ADR-0002 depends on switches off (ADR-0008).
 func TestCountedNodesLeaveTheWitnessOut(t *testing.T) {
 	nodes := map[string]*Node{
 		"node-b":  {Hostname: "b"},

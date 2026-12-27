@@ -17,7 +17,7 @@ func (m *MemberList) MembersSnapshot() map[string]*Member {
 // serve, coordinate or be chosen for anything. Every election, coordinator and
 // placement path reads this one, so none of them can see a Witness in any
 // status -- up, or down and reading StatusUnknown, which several of them would
-// otherwise consider (ADR-0006).
+// otherwise consider (ADR-0008).
 //
 // MembersSnapshot remains for whatever has to see every member: the health
 // checker that watches the Witness, the status report, the state broadcast.

@@ -117,7 +117,7 @@ once. A defect in a cluster of three or more, where a majority exists and should
 the accepted behaviour of a partitioned two-node cluster, which has no majority to appeal to —
 unless that cluster has a Witness it can reach and trust, in which case a Ruling ends it.
 See [ADR-0002](./docs/adr/0002-two-node-availability-over-safety.md) and
-[ADR-0006](./docs/adr/0006-a-witness-rules-on-overlapping-claims.md).
+[ADR-0008](./docs/adr/0008-a-witness-rules-on-overlapping-claims.md).
 _Avoid_: dual active, both active — these name the symptom without saying it is unintended in
 one case and not the other
 
@@ -144,6 +144,6 @@ _Avoid_: verdict, vote, decision, election
 **Fenced**:
 A member that has given up Claims because a Ruling went against it. A condition, not a status —
 like Split-brain, no node publishes it — and local to the member: it does not survive a restart.
-See [ADR-0006](./docs/adr/0006-a-witness-rules-on-overlapping-claims.md).
+See [ADR-0008](./docs/adr/0008-a-witness-rules-on-overlapping-claims.md).
 _Avoid_: stood down, self-demoted, isolated, minority side — a two-node cluster has no majority,
 so it has no minority either

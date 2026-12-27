@@ -84,7 +84,7 @@ type ServerReference interface {
 	HandoffInProgress() string
 	// Addresses orphan redistribution must leave alone, because the Witness
 	// says a peer this node cannot see is still serving them, or a Ruling took
-	// them from this node. Never blocks; empty without a Witness (ADR-0006).
+	// them from this node. Never blocks; empty without a Witness (ADR-0008).
 	WitnessHeldBack() map[string]bool
 }
 
@@ -2256,7 +2256,7 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 			// unknown, which is re-asked every cycle and held Unknown (#276's
 			// path): it never reads as up, so it never reads as arbitrating.
 			// Safe to accept from anyone, since setStatusLocked gives Witness
-			// only to a member whose config makes it one (ADR-0006).
+			// only to a member whose config makes it one (ADR-0008).
 			role = StatusWitness
 		}
 	}

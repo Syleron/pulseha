@@ -56,7 +56,7 @@ func (a witnessAnswer) String() string {
 
 // witnessFence is this node's side of arbitration: whether it is Fenced, and
 // when the Witness last answered it. In memory only, and cleared by a restart:
-// a persisted Fenced could outlive the situation that justified it (ADR-0006).
+// a persisted Fenced could outlive the situation that justified it (ADR-0008).
 type witnessFence struct {
 	mu         pulselock.Mutex
 	fenced     bool
@@ -180,7 +180,7 @@ type contested struct {
 // longer claiming, because the network follows whoever announced last and that
 // is usually the loser, which promoted into the partition. Re-announcing on the
 // Ruling itself would race the loser's own last announcement; on the release it
-// cannot (ADR-0006).
+// cannot (ADR-0008).
 //
 // In active-active it also records which addresses a peer it cannot see is
 // still serving to the Witness, so that orphan redistribution leaves them alone

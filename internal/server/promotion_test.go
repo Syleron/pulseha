@@ -103,7 +103,7 @@ func TestCanPromoteWithoutConfirmedRelease(t *testing.T) {
 }
 
 // The Witness's answer joins the same decision. Unreachable from here is the
-// question it settles: dead, or only cut off from this node (ADR-0006).
+// question it settles: dead, or only cut off from this node (ADR-0008).
 func TestCanPromoteWithTheWitnessAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

@@ -172,7 +172,7 @@ func (q *QuorumManager) StartVotingSession(voteType VoteType, subject string, de
 	cfg.Lock()
 	// The Witness is never part of the electorate: it does not vote, and a
 	// cluster that counted it would reach three and start holding votes it was
-	// never meant to need (ADR-0006).
+	// never meant to need (ADR-0008).
 	members := config.CountedNodeIDs(cfg.Nodes)
 	cfg.Unlock()
 	q.Lock()

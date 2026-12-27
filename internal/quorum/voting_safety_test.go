@@ -130,7 +130,7 @@ func TestRecoveredProposalCannotReuseExistingVotes(t *testing.T) {
 
 // A Witness never votes. With two serving nodes and a Witness there is no
 // electorate of three to hold a session over, and with three serving nodes the
-// Witness is not one of the voters (ADR-0006).
+// Witness is not one of the voters (ADR-0008).
 func TestTheWitnessIsNeverInTheElectorate(t *testing.T) {
 	withWitness := func(serving int) *QuorumManager {
 		cfg := &config.Config{Nodes: map[string]*config.Node{"witness": {Witness: true}}}
