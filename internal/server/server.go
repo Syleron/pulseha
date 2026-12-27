@@ -237,12 +237,14 @@ type Server struct {
 	published atomic.Pointer[convergence]
 
 	// witnessHistory is, on the Witness, what it last saw held without contest;
-	// see witnessHistory. witnessLoopOnce/witnessLoopStop run and stop the loop
-	// that does this node's part of arbitration (startWitnessLoop).
+	// see witnessHistory. witnessLoopStop, set once the loop that does this
+	// node's part of arbitration is running, ends it; witnessLoopOver keeps a
+	// start that arrives after Stop from running it. Both under witnessLoopMu.
 	witnessHistory  witnessHistory
 	witnessFence    witnessFence
-	witnessLoopOnce sync.Once
+	witnessLoopMu   pulselock.Mutex
 	witnessLoopStop chan struct{}
+	witnessLoopOver bool
 	// The Witness listener and the connections made on the Witness path; see
 	// witness_listener.go. Their own locks, never held across anything else.
 	witnessListenMu      pulselock.Mutex

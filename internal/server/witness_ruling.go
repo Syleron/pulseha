@@ -258,35 +258,38 @@ func (s *Server) observeForHistory(ctx context.Context) {
 }
 
 // startWitnessLoop starts, once, the loop that does this node's part of
-// arbitration on every tick: the Witness records what it sees. Stopped by Stop.
+// arbitration on every tick: the Witness records what it sees. Stopped by Stop,
+// after which it does not start again: a join starts it from a goroutine of its
+// own, which can run after the server has stopped.
 func (s *Server) startWitnessLoop(interval time.Duration) {
-	s.witnessLoopOnce.Do(func() {
-		stop := make(chan struct{})
-		s.witnessLoopStop = stop
-		go func() {
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stop:
-					return
-				case <-ticker.C:
-					s.witnessLoopTick()
-				}
+	s.witnessLoopMu.Lock()
+	defer s.witnessLoopMu.Unlock()
+	if s.witnessLoopStop != nil || s.witnessLoopOver {
+		return
+	}
+	stop := make(chan struct{})
+	s.witnessLoopStop = stop
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				s.witnessLoopTick()
 			}
-		}()
-	})
+		}
+	}()
 }
 
 func (s *Server) stopWitnessLoop() {
-	if s.witnessLoopStop == nil {
-		return
-	}
-	select {
-	case <-s.witnessLoopStop:
-	default:
+	s.witnessLoopMu.Lock()
+	defer s.witnessLoopMu.Unlock()
+	if s.witnessLoopStop != nil && !s.witnessLoopOver {
 		close(s.witnessLoopStop)
 	}
+	s.witnessLoopOver = true
 }
 
 func (s *Server) witnessLoopTick() {

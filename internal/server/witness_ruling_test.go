@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/rpc"
@@ -144,5 +145,33 @@ func TestTheWitnessTickRecordsWhatItSees(t *testing.T) {
 	b.witnessLoopTick()
 	if elected, _ := b.witnessHistory.snapshot(); elected != "" {
 		t.Errorf("a node that is not the Witness recorded %q", elected)
+	}
+}
+
+// A join starts the loop from a goroutine of its own, so the server can stop first, or
+// at the same moment. Either way nothing may be left running. Meant for -race too.
+func TestTheWitnessLoopDoesNotOutliveStop(t *testing.T) {
+	s := newVotingServer(t, "a")
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		s.startWitnessLoop(time.Hour)
+	}()
+	s.stopWitnessLoop()
+	<-started
+	s.stopWitnessLoop() // twice is harmless
+
+	if s.witnessLoopStop != nil {
+		select {
+		case <-s.witnessLoopStop:
+		default:
+			t.Error("the loop is still running after Stop")
+		}
+	}
+	late := newVotingServer(t, "a")
+	late.stopWitnessLoop()
+	late.startWitnessLoop(time.Hour)
+	if late.witnessLoopStop != nil {
+		t.Error("the loop started after Stop")
 	}
 }
