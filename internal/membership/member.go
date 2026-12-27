@@ -336,15 +336,14 @@ func (m *Member) MakeActive(ips []string) error {
 // in active-active would lose track of the addresses the node already hosts.
 //
 // Only what was new is returned: re-announcing an address this member already holds is
-// what defect #33's stale announce set cost. promoted says it was not Active before.
-func (m *Member) claimActiveIPs(ips []string) (added []string, promoted bool) {
+// what defect #33's stale announce set cost.
+func (m *Member) claimActiveIPs(ips []string) (added []string) {
 	m.UpdateClaim(func(current Claim) (Claim, bool) {
-		promoted = current.Status != StatusActive
 		added = addressesNotIn(current.ActiveIPs, ips)
 		current.Status = StatusActive
 		return current.WithAddresses(ips...), true
 	})
-	return added, promoted
+	return added
 }
 
 // addressesNotIn returns the entries of want that held does not already

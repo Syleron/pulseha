@@ -1,6 +1,7 @@
 package membership
 
 import (
+	"context"
 	"crypto/subtle"
 	"fmt"
 	"slices"
@@ -41,6 +42,9 @@ type MemberList struct {
 	// foreign. See RetireClusterToken. Atomic for the same reason as certDir: the
 	// health checker and the HealthCheck handler both read it on every call.
 	retiredToken atomic.Pointer[retiredClusterToken]
+
+	// placing is closed when the latest Place has finished; nil if there was none.
+	placing atomic.Pointer[chan struct{}]
 }
 
 // RetiredClusterTokenGrace is how long a replaced cluster token keeps being
@@ -219,9 +223,8 @@ func (m *MemberList) UpdateConfig(cfg *config.Config) {
 
 // bringUp is addresses recorded as a member's and not yet up on it.
 type bringUp struct {
-	member   *Member
-	ips      []string
-	promoted bool // it was not Active until it was given these
+	member *Member
+	ips    []string
 }
 
 // bringUpAll brings each member's addresses up, on every member at once, and returns when
@@ -303,20 +306,67 @@ func (m *MemberList) PlanPlacement(ips []string) map[string][]string {
 // unavailable, an address a member has claimed since, such as one that came back, and
 // all of it if the cluster is no longer active-active, where one node carries them all.
 //
-// tellPeers is called first if that makes any node Active. Each such node becomes Active
-// when it is asked, sees the others change, and broadcasts what it knows of them. Asked at
-// once, they each still knew the others as Passive, and that demoted them: they dropped
-// the addresses they had just been given.
+// tellPeers is called first if any of those nodes was not Active. Each such node becomes
+// Active when it is asked, sees the others change, and broadcasts what it knows of them.
+// Asked at once, they each still knew the others as Passive, and that demoted them: they
+// dropped the addresses they had just been given.
 func (m *MemberList) Place(plan map[string][]string, tellPeers func()) error {
+	placed := make(chan struct{})
+	m.placing.Store(&placed)
+	defer close(placed)
+
+	// Before the claims are recorded, not between that and the bring-up. It waits up to 2s
+	// for a peer that is down, and a node that reports what it holds meanwhile, nothing
+	// yet, would overwrite its claim.
+	if m.makeActive(plan) {
+		tellPeers()
+	}
 	work, err := m.claimPlacement(plan)
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(work, func(w bringUp) bool { return w.promoted }) {
-		tellPeers()
-	}
 	m.bringUpAll(work)
 	return nil
+}
+
+// AwaitPlacement waits for a Place that is running to finish. A command that takes
+// addresses away calls it first: run while they are going up, it finds an address not there
+// yet, reports it gone, and it is then brought up for good. Nothing a health check needs
+// may wait here, which is why it is not the list lock.
+func (m *MemberList) AwaitPlacement(ctx context.Context) error {
+	placed := m.placing.Load()
+	if placed == nil {
+		return nil
+	}
+	select {
+	case <-*placed:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("this node is still sharing out floating IPs; try again shortly: %w", ctx.Err())
+	}
+}
+
+// makeActive makes the nodes plan names Active, and reports whether any was not.
+func (m *MemberList) makeActive(plan map[string][]string) (changed bool) {
+	m.Lock()
+	defer m.Unlock()
+	if m.config.Pulse.Mode != "active-active" {
+		return false
+	}
+	for _, node := range m.getAvailableNodes() {
+		if len(plan[node.ID]) == 0 {
+			continue
+		}
+		node.UpdateClaim(func(current Claim) (Claim, bool) {
+			if current.Status == StatusActive {
+				return current, false
+			}
+			changed = true
+			current.Status = StatusActive
+			return current, true
+		})
+	}
+	return changed
 }
 
 // claimPlacement checks plan against the cluster as it is now and records what still
@@ -327,12 +377,18 @@ func (m *MemberList) claimPlacement(plan map[string][]string) ([]bringUp, error)
 	if m.config.Pulse.Mode != "active-active" {
 		return nil, fmt.Errorf("the cluster is no longer active-active")
 	}
-	for id, ips := range plan {
-		plan[id] = m.unclaimedLocked(ips)
-	}
 	nodes := m.getAvailableNodes()
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("no available nodes for IP redistribution")
+	}
+	groups := groupIndex(m.config.Groups)
+	for id, ips := range plan {
+		// One address the node cannot place, in no group or in none of its groups, would
+		// have its whole share refused.
+		hosts := nodeHostableGroups(m.config, id)
+		plan[id] = slices.DeleteFunc(m.unclaimedLocked(ips), func(ip string) bool {
+			return hosts != nil && !hosts[groups[ip]]
+		})
 	}
 	return claimPlan(plan, nodes), nil
 }
@@ -355,8 +411,8 @@ func claimPlan(plan map[string][]string, nodes []*Member) []bringUp {
 		if len(plan[node.ID]) == 0 {
 			continue
 		}
-		if added, promoted := node.claimActiveIPs(plan[node.ID]); len(added) > 0 {
-			work = append(work, bringUp{node, added, promoted})
+		if added := node.claimActiveIPs(plan[node.ID]); len(added) > 0 {
+			work = append(work, bringUp{node, added})
 		}
 	}
 	return work
@@ -695,6 +751,7 @@ func (m *MemberList) Clear() {
 // RemoveMember removes a member from the list
 // The id parameter can be either a node ID or a hostname
 func (m *MemberList) RemoveMember(id string) error {
+	_ = m.AwaitPlacement(context.Background())
 	m.Lock()
 	defer m.Unlock()
 

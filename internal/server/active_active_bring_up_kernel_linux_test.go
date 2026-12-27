@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/syleron/pulseha/internal/membership"
+	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/network"
 	"github.com/syleron/pulseha/rpc"
 	"github.com/vishvananda/netlink"
@@ -101,6 +103,54 @@ func TestActiveActiveBringUpKernel(t *testing.T) {
 				}
 			}
 		})
+	}
+	t.Run("an address removed meanwhile", func(t *testing.T) { removeWhileBringingUp(t, iface) })
+}
+
+// Found in review, 20 times out of 20: removed in the middle of this node bringing up its
+// share, an address was not up yet, so the command said it was gone. It then came up, in no
+// group, and nothing ever took it down.
+func removeWhileBringingUp(t *testing.T, iface string) {
+	prevLocation := config.CONFIG_LOCATION
+	config.CONFIG_LOCATION = filepath.Join(t.TempDir(), "config.json")
+	t.Cleanup(func() { config.CONFIG_LOCATION = prevLocation })
+	s := newVotingServer(t, "a")
+	t.Cleanup(s.ipMonitor.Stop)
+	var ips []string
+	for i := range 50 {
+		ips = append(ips, fmt.Sprintf("10.254.60.%d/24", i+1))
+	}
+	last := ips[len(ips)-1]
+	s.config.Groups = map[string][]string{"group": slices.Clone(ips)}
+	s.config.Pulse.HealthCheckInterval, s.config.Pulse.FailOverInterval = 1000, 5000
+	s.config.Pulse.FailOverLimit = 10000
+	s.config.Nodes["a"].IPGroups = map[string][]string{iface: {"group"}}
+	s.memberList.GetMemberByID("a").SetStatus(membership.StatusActive)
+
+	placed := make(chan error, 1)
+	go func() {
+		placed <- s.memberList.Place(map[string][]string{"a": slices.Clone(ips)}, func() {})
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if held, _, _ := network.CheckIfIPExists(ips[0]); held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first address never came up")
+		}
+	}
+	resp, err := s.RemoveIPFromGroup(t.Context(), &rpc.RemoveIPFromGroupRequest{GroupName: "group", Ip: last})
+	if err != nil || !resp.Success {
+		t.Errorf("remove-ip: %v %v", resp, err)
+	}
+	if err := <-placed; err != nil {
+		t.Error(err)
+	}
+	if held, _, err := network.CheckIfIPExists(last); err != nil || held {
+		t.Errorf("%s is up after it was removed (%v)", last, err)
+	}
+	if held, _, err := network.CheckIfIPExists(ips[1]); err != nil || !held {
+		t.Errorf("%s is not up (%v)", ips[1], err)
 	}
 }
 

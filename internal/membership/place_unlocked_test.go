@@ -3,6 +3,7 @@ package membership
 import (
 	"context"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"testing"
@@ -227,4 +228,109 @@ func TestCallersAtOnceShareOneConnection(t *testing.T) {
 	}()
 	b.dropClient()
 	<-done
+}
+
+// While peers are told who is becoming Active, up to 2s if one is down, the cluster moves
+// on. Both of these were found in review.
+func TestWhatChangesWhilePeersAreToldIsNotPlacedAsPlanned(t *testing.T) {
+	ips := []string{"10.0.0.1/24", "10.0.0.2/24"}
+	for _, tc := range []struct {
+		name      string
+		meanwhile func(ml *MemberList)
+		want      []string
+	}{
+		// It overwrote the claim, and the same pass then counted the node as empty.
+		{"the node reports it holds nothing", func(ml *MemberList) {
+			ml.GetMemberByID("b").SetActiveIPs(nil)
+		}, ips},
+		// Its group could not be found, and the node was asked for none of its share.
+		{"one address leaves the config", func(ml *MemberList) {
+			cfg := ml.Config()
+			ml.UpdateConfig(&config.Config{Pulse: cfg.Pulse, Groups: map[string][]string{"group": ips[1:]}, Nodes: cfg.Nodes})
+		}, ips[1:]},
+		{"the node is unassigned from the group", func(ml *MemberList) {
+			cfg := ml.Config()
+			nodes := maps.Clone(cfg.Nodes)
+			b := *nodes["b"]
+			b.IPGroups = nil
+			nodes["b"] = &b
+			ml.UpdateConfig(&config.Config{Pulse: cfg.Pulse, Groups: cfg.Groups, Nodes: nodes})
+		}, nil},
+		{"the node enters maintenance", func(ml *MemberList) {
+			ml.GetMemberByID("b").SetClaim(Claim{Status: StatusMaintenance})
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ml, asked, finish := slowCluster(t, ips)
+			close(finish)
+			ml.Members["gone"].SetActiveIPs(nil)
+			b := ml.Members["b"]
+			b.SetStatus(StatusPassive)
+
+			if err := ml.Place(map[string][]string{"b": slices.Clone(ips)}, func() { tc.meanwhile(ml) }); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := b.GetActiveIPs(); !slices.Equal(got, tc.want) {
+				t.Errorf("b was given %v, want %v", got, tc.want)
+			}
+			if want := min(len(tc.want), 1); len(asked) != want {
+				t.Errorf("b was asked %d times, want %d", len(asked), want)
+			}
+		})
+	}
+}
+
+func TestAwaitPlacement(t *testing.T) {
+	ips := []string{"10.0.0.1/24", "10.0.0.2/24"}
+	ml, asked, finish := slowCluster(t, ips)
+	if err := ml.AwaitPlacement(t.Context()); err != nil {
+		t.Fatalf("before any placement: %v", err)
+	}
+	ml.Members["gone"].SetActiveIPs(nil)
+	go func() { _ = ml.Place(map[string][]string{"b": ips}, func() {}) }()
+	<-asked
+
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := ml.AwaitPlacement(short); err == nil {
+		t.Error("did not wait for the placement")
+	}
+	removed := make(chan error, 1)
+	go func() { removed <- ml.RemoveMember("gone") }()
+	select {
+	case err := <-removed:
+		t.Error("a member was removed in the middle of the placement")
+		removed <- err
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(finish)
+	if err := ml.AwaitPlacement(t.Context()); err != nil {
+		t.Errorf("after it finished: %v", err)
+	}
+	if err := <-removed; err != nil {
+		t.Error(err)
+	}
+}
+
+// Placing at once here makes `node remove` of a running node report success while the peers
+// pull the node back into their configs, and voting then fails (docs/TEST-PLAN.md #129).
+func TestRemovingANodeStillAsksOneNodeAtATime(t *testing.T) {
+	ips := []string{"10.0.0.1/24", "10.0.0.2/24"}
+	ml, asked, finish := slowCluster(t, ips)
+	removed := make(chan error, 1)
+	go func() { removed <- ml.RemoveMember("gone") }()
+	<-asked
+	select {
+	case id := <-asked:
+		t.Errorf("%s was asked while the first was still busy", id)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(finish)
+	if err := <-removed; err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 {
+		t.Errorf("%d more nodes were asked, want 1", len(asked))
+	}
 }
