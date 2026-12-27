@@ -986,6 +986,14 @@ func (h *HealthChecker) checkForActiveNodeFailure() {
 
 	h.logger.Debug("ACTIVE_CHECK: Active node found", "hostname", activeMember.Hostname, "nodeID", activeMember.ID)
 
+	// This node is never out of its own reach. Its LastHCResponse is the start of its last
+	// pass, and a pass that has just lost a peer can outlast the limit: the 2s deep check,
+	// then two broadcasts that each wait 2s for it. Read as silence, that made a healthy
+	// Active mark itself Unknown, which no election will promote.
+	if localID, err := h.localNodeID(); err == nil && activeMember.ID == localID {
+		return
+	}
+
 	// Check if the active node has been unreachable for too long
 	member := activeMember
 	member.mu.Lock()
