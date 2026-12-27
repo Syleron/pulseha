@@ -65,6 +65,11 @@ Two consequences of that are easy to undo by accident:
   Witness or Unknown whoever writes its status, and every election, coordinator, placement and
   promotion path reads a member list with the Witness taken out. A decision path that ranges over
   every member is the bug.
+- **Taking the Witness out of the candidates does not stop it deciding about them.** It runs the
+  same health checks, so it needs its own refusal: the pass that acts on what they found ends at
+  once on the Witness, and so does every automatic promotion. Without that, a Witness that lost
+  sight of the Active alone saw one Passive node, took itself for the Election Coordinator and
+  promoted it. A healthy pair had its whole group moved in 8s — measured on the lab appliances.
 - **A Witness may only join a cluster whose every member understands one.** An older binary
   counts every configured node, so to it a pair with a Witness is three, and its two-node path is
   off. The join asks each member for the Witness protocol version it speaks and refuses on any

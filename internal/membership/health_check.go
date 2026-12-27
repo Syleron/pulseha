@@ -935,6 +935,13 @@ func (h *HealthChecker) startReconcilePassLocked() {
 func (h *HealthChecker) checkForActiveNodeFailure() {
 	h.logger.Debug("ACTIVE_CHECK: Starting active node failure check")
 
+	// Everything below acts on the cluster, and the Witness only watches it (ADR-0008).
+	// Taking it out of the candidates did not stop it acting on them: with the Active out
+	// of its sight, a healthy pair showed it one Passive node, and it elected that one.
+	if h.localIsWitness() {
+		return
+	}
+
 	h.nextReconcileCycle()
 
 	members := h.members.CandidatesSnapshot()
@@ -1083,6 +1090,16 @@ func (h *HealthChecker) localNodeID() (string, error) {
 		return "", errors.New("member list has no config")
 	}
 	return cfg.GetLocalNodeUUID()
+}
+
+// localIsWitness reports whether this node is the cluster's Witness.
+func (h *HealthChecker) localIsWitness() bool {
+	id, err := h.localNodeID()
+	if err != nil {
+		return false
+	}
+	local := h.members.GetMemberByID(id)
+	return local != nil && local.IsWitness()
 }
 
 // makePassiveTimeout bounds a demotion issued by the consolidation invariant,
@@ -2543,6 +2560,10 @@ func statusToString(status MemberStatus) string {
 
 func (h *HealthChecker) tryAutomaticPromotion(candidate *Member) bool {
 	if candidate == nil {
+		return false
+	}
+	// Every automatic promotion comes through here, whatever decided on it.
+	if h.localIsWitness() {
 		return false
 	}
 	server := h.server

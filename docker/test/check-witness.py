@@ -8,6 +8,8 @@ Witness container doubles as the client whose ARP cache is checked.
 Phases, in order, each asserted on the kernel -- `ip addr` on the nodes and
 `ip neigh` on the client -- never on the daemons' own claims:
 
+  blind       cut the Witness off from the incumbent, on both networks, and from
+              nothing else: the pair is healthy, so nothing may move.
   tier-1      cut the control link between the nodes with the Witness up: the
               incumbent stays sole holder, the other never promotes.
   control     the same cut with the Witness frozen: both nodes end up holding,
@@ -105,6 +107,13 @@ def cut(action):
             execute(i, 'iptables', action, chain, direction, control(other), '-j', 'DROP')
 
 
+def blind(action):
+    """The Witness loses the incumbent, node2, and nothing else loses anything."""
+    for address in (control(2), service(2)):
+        for chain, direction in [('INPUT', '-s'), ('OUTPUT', '-d')]:
+            execute(WITNESS, 'iptables', action, chain, direction, address, '-j', 'DROP')
+
+
 def signal(i, sig):
     execute(i, 'pkill', '-' + sig, '-x', 'pulseha')
 
@@ -131,6 +140,13 @@ def client_reaches(phase, seconds, want):
             return
         time.sleep(1)
     raise AssertionError(f'{phase}: client ARP entry never reached {want} (last {client_sees(phase)})')
+
+
+def status_of(i, other):
+    """node other's status, as node i has it."""
+    status = json.loads(execute(i, 'pulsectl', 'status', '--json'))
+    name = names[other-1].rsplit('-', 1)[1]
+    return next(m['status'] for m in status['members'] if m['hostname'] == name)
 
 
 def witness_reading():
@@ -194,6 +210,22 @@ try:
     print('Witness: arbitrating', flush=True)
     hold('baseline', 15, [2])
 
+    # A Witness that sees only the Passive must not take that for a failed Active.
+    # It did: it elected node1 and moved the address off a serving node2.
+    blind('-I')
+    try:
+        hold('blind', a.cut_seconds, [2])
+        st = status_of(WITNESS, 2)
+        if st != 'Unknown':
+            raise AssertionError(f'blind: the Witness still reads node2 as {st}, so the cut proved nothing')
+    finally:
+        blind('-D')
+    deadline = time.monotonic()+60
+    while witness_reading() != ('Witness', True):
+        if time.monotonic() > deadline:
+            raise AssertionError(f'blind: the Witness never read as arbitrating again (last {witness_reading()})')
+        time.sleep(1)
+
     # Tier 1: cut the heartbeat path only; the Witness sees both.
     cut('-I')
     try:
@@ -250,7 +282,7 @@ try:
         client_reaches('sigstop', 30, mac(1, ifaces[1]))
     finally:
         signal(2, 'CONT')
-    print('PASS: tier-1 hold, both-Active control, ruling with re-announcement, frozen incumbent', flush=True)
+    print('PASS: blind Witness, tier-1 hold, both-Active control, ruling with re-announcement, frozen incumbent', flush=True)
 finally:
     for i, name in enumerate(created, 1):
         try:
