@@ -13,6 +13,7 @@ address, and leaves it alone when it cannot
 | -- | -- |
 | Both nodes, each claiming the same address | It rules for the node it last saw serving; the other gives the address back, and the keeper re-announces it once the other has |
 | One node only — the other answers nobody | The survivor promotes |
+| One node, and the other answers but refuses it — it missed a token rotation, say | The survivor does not promote; `pulsectl node promote --node-id <id> --force` does |
 | Nothing, or it cannot be trusted | Both nodes stay Active, exactly as without a Witness |
 
 The Witness never serves, never votes and is never counted: a pair with a Witness is still a
@@ -30,7 +31,8 @@ Witness there.
 
 1. **Every member runs a build that understands a Witness.** A Witness join is refused while any
    member reports an older Witness protocol or cannot be asked, because an older build would
-   count the Witness as a third node.
+   count the Witness as a third node. A node on an older build is refused by a cluster that
+   already has a Witness, for the same reason. Do not roll a member back to one either.
 
 2. **Join the Witness box** from the box itself, with a token from the cluster:
 

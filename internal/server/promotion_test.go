@@ -129,6 +129,12 @@ func TestCanPromoteWithTheWitnessAnswer(t *testing.T) {
 		{"a Fenced node waits out a brief silence", false, true, false, witnessSilentWhileFenced, false},
 		{"an operator can cut the hold-down short", false, true, true, witnessSilentWhileFenced, true},
 
+		// Up, but what it holds is not known: blocked, unless an operator insists.
+		{"a peer that refused the Witness is not claimed", false, true, false, witnessPeerRefused, false},
+		{"an operator can go past a peer that refused the Witness", false, true, true, witnessPeerRefused, true},
+		{"a wedged peer that refused the Witness is not claimed", true, true, false, witnessPeerRefused, false},
+		{"nor by force", true, true, true, witnessPeerRefused, false},
+
 		// A wedged peer -- accepts a connection, answers nothing -- is the TC-6
 		// rule, and only one answer lifts it: a trusted Witness that asked the
 		// peer itself and got nothing either. A frozen box holds the address

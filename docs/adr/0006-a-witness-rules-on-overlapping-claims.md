@@ -67,7 +67,11 @@ Two consequences of that are easy to undo by accident:
 - **A Witness may only join a cluster whose every member understands one.** An older binary
   counts every configured node, so to it a pair with a Witness is three, and its two-node path is
   off. The join asks each member for the Witness protocol version it speaks and refuses on any
-  member that is older or cannot be asked.
+  member that is older or cannot be asked. A node joining a cluster that has a Witness sends its
+  own version, and is refused on the same terms.
+- **A Witness keeps its own role.** A build that predates the Witness drops the role from every
+  config it sends on, as a member rolled back to one would. The Witness never adopts that: it
+  keeps its role and publishes it again, as every node does its `witness_address`.
 
 ## Evidence has to be live, and it has to be trusted
 
@@ -86,6 +90,10 @@ Two consequences of that are easy to undo by accident:
   address is duplicated, which ADR-0002 already ranks above dark in a pair, and the Ruling settles
   it when the daemon thaws. No Witness, a silent or untrusted one, or a Witness that sees the peer
   answering leaves the rule exactly as it was.
+- **A peer that answers and refuses is up, not gone.** One that missed a cluster token rotation
+  refuses the Witness, and may well be the Active. The Report marks it *refused*, which is neither
+  visible nor gone: nothing is claimed from it, a wedged peer stays blocked, and only an operator's
+  force goes past it. A peer that refuses this node directly already blocks a promotion the same way.
 - **The Witness never speaks for anyone's state.** It sees both sides of a partition, so the
   member states it would broadcast are each side's relayed to the other. A node that cannot reach
   its peer, handed a second-hand view of two Actives, settled them by its own tie-break against the

@@ -104,11 +104,17 @@ func (s *Server) WitnessReport(ctx context.Context, req *rpc.WitnessReportReques
 	}
 	cfg.Unlock()
 
+	// A refusal says who is refusing, so that the Witness can tell a member that is
+	// up and out of step from one that is gone. The id is not a secret: a refused
+	// health check carries it too.
+	refuse := func(why string) (*rpc.WitnessReportResponse, error) {
+		return &rpc.WitnessReportResponse{Success: false, Message: why, Self: &rpc.MemberClaim{NodeId: localID}}, nil
+	}
 	if req.GetClusterToken() == "" || !tokensEqual(req.GetClusterToken(), token) {
-		return &rpc.WitnessReportResponse{Success: false, Message: "cluster token mismatch"}, nil
+		return refuse("cluster token mismatch")
 	}
 	if !askerKnown {
-		return &rpc.WitnessReportResponse{Success: false, Message: "asker is not a member of this cluster"}, nil
+		return refuse("asker is not a member of this cluster")
 	}
 
 	resp := &rpc.WitnessReportResponse{
@@ -153,7 +159,7 @@ func (s *Server) observePeers(ctx context.Context, localID, token string, peers 
 			defer cancel()
 			claim, err := s.askPeerForClaim(pctx, localID, token, id, &node)
 			if err != nil {
-				views[i] = &rpc.PeerView{NodeId: id, Reason: err.Error()}
+				views[i] = &rpc.PeerView{NodeId: id, Reason: err.Error(), Refused: errors.Is(err, errPeerRefused)}
 				return
 			}
 			views[i] = &rpc.PeerView{NodeId: id, Visible: true, Claim: claim}
@@ -162,6 +168,10 @@ func (s *Server) observePeers(ctx context.Context, localID, token string, peers 
 	wg.Wait()
 	return views
 }
+
+// errPeerRefused is askPeerForClaim's answer for a peer that replied as itself and
+// would not report. It is up, so it must never be read as gone.
+var errPeerRefused = errors.New("peer refused")
 
 // askPeerForClaim is one round-trip: the peer's own Claim, or why there is none.
 func (s *Server) askPeerForClaim(ctx context.Context, localID, token, id string, node *config.Node) (*rpc.MemberClaim, error) {
@@ -173,11 +183,11 @@ func (s *Server) askPeerForClaim(ctx context.Context, localID, token, id string,
 	switch {
 	case err != nil:
 		return nil, err
-	case !resp.GetSuccess():
-		return nil, fmt.Errorf("peer refused: %s", resp.GetMessage())
 	case resp.GetSelf().GetNodeId() != id:
 		// Whatever answered on that address is not the member this view names.
-		return nil, fmt.Errorf("answered as %q", resp.GetSelf().GetNodeId())
+		return nil, fmt.Errorf("answered as %q: %s", resp.GetSelf().GetNodeId(), resp.GetMessage())
+	case !resp.GetSuccess():
+		return nil, fmt.Errorf("%w: %s", errPeerRefused, resp.GetMessage())
 	}
 	return resp.GetSelf(), nil
 }

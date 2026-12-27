@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -318,5 +319,71 @@ func TestSeeingThePeerAgainClearsTheFence(t *testing.T) {
 	a.witnessLoopTick()
 	if a.witnessFence.isFenced() {
 		t.Fatal("still Fenced with the peer visible again")
+	}
+}
+
+// releaseCounter counts the times a peer is told to release its addresses. Whether it then
+// does depends on the platform: only Linux can verify a release.
+type releaseCounter struct {
+	*Server
+	releases atomic.Int32
+}
+
+func (c *releaseCounter) MakePassive(ctx context.Context, req *rpc.MakePassiveRequest) (*rpc.MakePassiveResponse, error) {
+	c.releases.Add(1)
+	return c.Server.MakePassive(ctx, req)
+}
+
+// A peer that has not heard of a token rotation refuses the Witness. It is up, and here
+// it is the Active, so it must not be reported as gone, and nothing may be taken from it.
+func TestAPeerThatRefusesTheWitnessIsNotTakenOver(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		refuses     bool
+		want        witnessAnswer
+		promoted    bool
+		force, gone bool
+		healed      bool // the link is back, and only the refusal is left
+	}{
+		{name: "refuses", refuses: true, want: witnessPeerRefused},
+		{name: "refuses, and an operator insists", refuses: true, force: true, want: witnessPeerRefused, promoted: true},
+		{name: "refuses as the link comes back", refuses: true, healed: true, want: witnessPeerRefused},
+		{name: "is gone", gone: true, want: witnessPeerNotVisible, promoted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, w := newWitnessTrio(t, "")
+			for _, s := range []*Server{a, b, w} {
+				s.config.Pulse.Mode = "active-passive"
+			}
+			b.memberList.GetMemberByID("b").SetStatus(membership.StatusActive)
+			// The link between a and b is down: b's bind address answers nobody.
+			a.memberList.GetMemberByID("b").SetStatus(membership.StatusUnknown)
+			if tc.refuses {
+				a.config.Pulse.ClusterToken, w.config.Pulse.ClusterToken = "rotated", "rotated"
+			}
+			if tc.gone {
+				b.stopWitnessListener()
+			}
+			asked := &releaseCounter{Server: b}
+			if tc.healed {
+				setVoterAddress(t, a, "b", serveVoter(t, asked))
+			}
+			a.witnessFence.fence(time.Now(), nil)
+
+			if got := a.witnessAnswerFor(context.Background(), "b"); got != tc.want {
+				t.Fatalf("answer = %v, want %v", got, tc.want)
+			}
+			if fenced := a.witnessFence.isFenced(); fenced == tc.gone {
+				t.Errorf("Fenced = %v; only a peer that is gone ends it", fenced)
+			}
+
+			a.performPromotionAsync("a", nil, tc.force)
+			if got := a.memberList.GetMemberByID("a").GetStatus() == membership.StatusActive; got != tc.promoted {
+				t.Errorf("promoted = %v, want %v", got, tc.promoted)
+			}
+			if n := asked.releases.Load(); n != 0 {
+				t.Errorf("b was told to release %d times; it would have, and it is the Active", n)
+			}
+		})
 	}
 }

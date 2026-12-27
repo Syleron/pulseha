@@ -1297,14 +1297,14 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	// The Witness rules, checked before anything is touched for the same reason
 	// the bind address is: refusing later would leave the member behind.
 	s.config.Lock()
-	refusal := witnessJoinRefusal(s.config.Nodes, nodeID, req.Witness)
+	refusal := witnessJoinRefusal(s.config.Nodes, req)
 	s.config.Unlock()
 	if refusal != "" {
 		s.logger.Warn("Refusing join", "hostname", req.Hostname, "witness", req.Witness, "reason", refusal)
 		return &rpc.JoinResponse{Success: false, Message: refusal}, nil
 	}
 	if req.Witness {
-		if err := s.confirmPeersUnderstandWitness(ctx, nodeID); err != nil {
+		if err := s.confirmPeersUnderstandWitness(ctx, req); err != nil {
 			s.logger.Warn("Refusing Witness join", "hostname", req.Hostname, "reason", err)
 			return &rpc.JoinResponse{Success: false, Message: err.Error()}, nil
 		}
@@ -1338,13 +1338,13 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 		if existing == nil {
 			continue
 		}
-		if existing.Hostname == req.Hostname || (existing.IP == req.BindIp && existing.Port == req.BindPort) {
-			if existingID != nodeID {
-				s.logger.Warn("Join detected duplicate node entry; replacing existing entry", "existing_id", existingID, "hostname", existing.Hostname, "ip", existing.IP, "port", existing.Port, "new_id", nodeID)
-				delete(s.config.Nodes, existingID)
-				// Also remove from member list to avoid stale member
-				s.memberList.ForgetMember(existingID)
-			}
+		// The same test the Witness rules above used, so that an entry they left
+		// out of the count is always one that goes.
+		if existingID != nodeID && joinReplaces(req, existingID, existing) {
+			s.logger.Warn("Join detected duplicate node entry; replacing existing entry", "existing_id", existingID, "hostname", existing.Hostname, "ip", existing.IP, "port", existing.Port, "new_id", nodeID)
+			delete(s.config.Nodes, existingID)
+			// Also remove from member list to avoid stale member
+			s.memberList.ForgetMember(existingID)
 		}
 	}
 	s.config.Nodes[nodeID] = &config.Node{
@@ -2152,6 +2152,11 @@ func canPromoteWithoutConfirmedRelease(peerStillAlive, haveQuorum, forceDemote b
 		// the same situation as a wedged peer -- alive and holding -- and force
 		// does not override that either. Promoting would only be ruled back.
 		return false
+	case witnessPeerRefused:
+		// Up, and possibly the Active. A member that refuses this node directly
+		// blocks the promotion for the same reason, and one that refused the
+		// Witness is no less alive. Only an operator can say it is not serving.
+		return forceDemote
 	case witnessSilentWhileFenced:
 		// This node was ruled against and the Witness has gone quiet only
 		// briefly; only an operator may cut the hold-down short.
@@ -2351,9 +2356,11 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			// handing the address to the node that was only cut off. Measured on
 			// the rig: the takeover happened in the same second as the heal.
 			witness := s.witnessAnswerFor(context.Background(), id)
-			if witness == witnessPeerServing {
-				s.logger.Warn("PROMOTE_ASYNC: Aborting promotion - the Witness reports the incumbent serving",
-					"unconfirmed_node", id, "target", targetNodeID)
+			// A peer that refused the Witness may be serving too, and asking it to
+			// release has the same cost. An operator's force goes past that one.
+			if witness == witnessPeerServing || witness == witnessPeerRefused && !forceDemote {
+				s.logger.Warn("PROMOTE_ASYNC: Aborting promotion - the incumbent is up, and the Witness cannot rule it out as serving",
+					"unconfirmed_node", id, "target", targetNodeID, "witness", witness)
 				s.restoreMemberStates(originalStates)
 				_ = s.broadcastNextEpoch(originalStates)
 				return
@@ -6086,7 +6093,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// Keeping a certificate the incoming config does not carry is a change to
 		// that config, and has to be published as one (GitHub #268): see
 		// reassertOwnCert below.
-		reassertOwnCert := false
+		reassertOwnCert, reassertOwnWitness := false, false
 		if prevLocalID != "" {
 			if mine, ok := cur.Nodes[prevLocalID]; ok && mine != nil {
 				if incoming, ok := newConfig.Nodes[prevLocalID]; ok && incoming != nil {
@@ -6096,9 +6103,16 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 						reassertOwnCert = mine.TLSCert != ""
 					}
 					incoming.TLSCert = mine.TLSCert
-					// Node-owned for the same reason: only this node knows where
-					// it listens on the Witness path (ADR-0006).
-					incoming.WitnessAddress = mine.WitnessAddress
+					// Node-owned for the same reason, and published when it differs
+					// for the same reason too: only this node knows where it listens
+					// on the Witness path, and its role is fixed at join (ADR-0006).
+					// A build that predates the Witness drops both from any config it
+					// sends on, which would have the Witness counted as a node.
+					//
+					// Unlike the certificate, an empty address is published: clearing
+					// it is a setting an operator can make.
+					reassertOwnWitness = incoming.WitnessAddress != mine.WitnessAddress || incoming.Witness != mine.Witness
+					incoming.WitnessAddress, incoming.Witness = mine.WitnessAddress, mine.Witness
 				}
 			}
 		}
@@ -6349,7 +6363,11 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			s.logger.Info("CONFIG_SYNC: publishing this node's certificate, which the adopted config did not carry",
 				"sender", senderID, "adopted_version", incomingStamp.version, "adopted_origin", incomingStamp.origin)
 		}
-		if reassertOwnID || reassertOwnCert {
+		if reassertOwnWitness {
+			s.logger.Info("CONFIG_SYNC: publishing this node's witness_address and role, which the adopted config carried differently",
+				"sender", senderID, "adopted_version", incomingStamp.version, "adopted_origin", incomingStamp.origin)
+		}
+		if reassertOwnID || reassertOwnCert || reassertOwnWitness {
 			s.markConfigDirty()
 		}
 
@@ -7891,8 +7909,9 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		// afterwards (#111 step 3). Best effort: a node with no certificate yet
 		// simply publishes for itself shortly after, which is what happened before
 		// this existed.
-		TlsCert: s.localCertificatePEM(),
-		Witness: req.Witness,
+		TlsCert:                s.localCertificatePEM(),
+		Witness:                req.Witness,
+		WitnessProtocolVersion: witnessProtocolVersion,
 	}
 	s.logger.Info("INITIATE_JOIN: Sending join request to target",
 		"targetHost", req.TargetHost,

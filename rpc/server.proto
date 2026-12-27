@@ -121,6 +121,11 @@ message JoinRequest {
     // counted. Fixed for the node's lifetime -- there is no RPC that changes it
     // afterwards (docs/adr/0006-a-witness-rules-on-overlapping-claims.md).
     bool witness = 7;
+    // The version of the Witness protocol the joiner understands; 0 from a build
+    // that predates it. Such a build may not join a cluster that has a Witness:
+    // it would count the Witness as a node, and drop its role from every config
+    // it sends on. See HealthCheckResponse.witness_protocol_version.
+    int32 witness_protocol_version = 8;
 }
 
 message JoinResponse {
@@ -754,6 +759,10 @@ message PeerView {
     bool visible = 2;
     MemberClaim claim = 3;     // set if and only if visible
     string reason = 4;         // why not visible; for logs, not for decisions
+    // The peer answered as itself and refused to report, as one that missed a
+    // cluster token rotation does. It is up, and what it holds is not known, so
+    // it is neither visible nor gone.
+    bool refused = 5;
 }
 
 message WitnessReportResponse {

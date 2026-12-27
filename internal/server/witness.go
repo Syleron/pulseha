@@ -17,8 +17,16 @@ import (
 // 1: the Witness status, the role in config, and a Witness never counted.
 const witnessProtocolVersion = 1
 
-// witnessJoinRefusal returns why the cluster in nodes cannot take a join by
-// nodeID, or "" when it can. Pure, so the rules can be tabled.
+// joinReplaces reports whether admitting req replaces the entry node, listed under
+// id: the joiner's own, or an earlier one for the same machine, which a node that was
+// reset leaves behind when it comes back under a new id.
+func joinReplaces(req *rpc.JoinRequest, id string, node *config.Node) bool {
+	return id == req.NodeId ||
+		sameMachine(node, &config.Node{Hostname: req.Hostname, IP: req.BindIp, Port: req.BindPort})
+}
+
+// witnessJoinRefusal returns why the cluster in nodes cannot take the join req,
+// or "" when it can. Pure, so the rules can be tabled.
 //
 // The rules follow from a Witness being for a two-node cluster and nothing else
 // (ADR-0006):
@@ -26,15 +34,18 @@ const witnessProtocolVersion = 1
 //   - no Witness for a cluster of three or more, which has a majority to appeal
 //     to and is END-2325's territory;
 //   - and from the other side, no third serving node into a cluster that has a
-//     Witness, which would turn it into exactly that.
+//     Witness, which would turn it into exactly that;
+//   - nor a second one on a build that predates the Witness, for the reason
+//     confirmPeersUnderstandWitness gives.
 //
-// A node rejoining under its own ID is judged against the cluster without its
-// old entry, so a rejoin is not refused for conflicting with itself.
-func witnessJoinRefusal(nodes map[string]*config.Node, nodeID string, witness bool) string {
+// A rejoining machine is judged against the cluster without the entry it
+// replaces, so a rejoin is not refused for conflicting with itself.
+func witnessJoinRefusal(nodes map[string]*config.Node, req *rpc.JoinRequest) string {
+	witness := req.Witness
 	existingWitness := ""
 	counted := 0
 	for id, node := range nodes {
-		if id == nodeID || node == nil {
+		if node == nil || joinReplaces(req, id, node) {
 			continue
 		}
 		if node.IsWitness() {
@@ -51,12 +62,15 @@ func witnessJoinRefusal(nodes map[string]*config.Node, nodeID string, witness bo
 	case !witness && existingWitness != "" && counted >= 2:
 		return fmt.Sprintf("this cluster has two nodes and a Witness (%s); remove the Witness before adding a third node",
 			existingWitness)
+	case existingWitness != "" && req.WitnessProtocolVersion < witnessProtocolVersion:
+		return fmt.Sprintf("this cluster has a Witness (%s), and the joining node runs a PulseHA build that predates it; "+
+			"upgrade that node first", existingWitness)
 	}
 	return ""
 }
 
 // confirmPeersUnderstandWitness asks every configured member other than this
-// node, and other than skip, which version of the Witness protocol it
+// node, and other than one req replaces, which version of the Witness protocol it
 // understands, and refuses unless all of them answer at least 1.
 //
 // The cost of admitting a Witness to a cluster with an older binary in it is the
@@ -65,7 +79,7 @@ func witnessJoinRefusal(nodes map[string]*config.Node, nodeID string, witness bo
 // partition it is on the wrong side of leaves it refusing to promote. A member
 // that cannot be asked is refused for the same reason -- a join that cannot
 // confirm this is not safe to make.
-func (s *Server) confirmPeersUnderstandWitness(ctx context.Context, skip string) error {
+func (s *Server) confirmPeersUnderstandWitness(ctx context.Context, req *rpc.JoinRequest) error {
 	cfg := s.currentConfig()
 	localID, _ := cfg.GetLocalNodeUUID()
 	token := cfg.Pulse.ClusterToken
@@ -73,7 +87,7 @@ func (s *Server) confirmPeersUnderstandWitness(ctx context.Context, skip string)
 	cfg.Lock()
 	peers := make(map[string]*config.Node, len(cfg.Nodes))
 	for id, node := range cfg.Nodes {
-		if id != localID && id != skip && node != nil {
+		if id != localID && node != nil && !joinReplaces(req, id, node) {
 			peers[id] = node
 		}
 	}

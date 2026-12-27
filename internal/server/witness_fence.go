@@ -32,6 +32,9 @@ const (
 	// witnessPeerServing: the peer answered the Witness claiming Active. Cut off
 	// from this node, not dead.
 	witnessPeerServing
+	// witnessPeerRefused: the peer answered the Witness and would not report. It is
+	// up, and may be serving; nothing says which.
+	witnessPeerRefused
 )
 
 func (a witnessAnswer) String() string {
@@ -44,6 +47,8 @@ func (a witnessAnswer) String() string {
 		return "peer-idle"
 	case witnessPeerServing:
 		return "peer-serving"
+	case witnessPeerRefused:
+		return "peer-refused"
 	default:
 		return "silent"
 	}
@@ -139,6 +144,8 @@ func (s *Server) witnessAnswerFor(ctx context.Context, peerID string) witnessAns
 			continue
 		}
 		switch {
+		case v.GetRefused():
+			return witnessPeerRefused
 		case !v.GetVisible():
 			// The peer is gone: whatever this node was ruled out of, there is
 			// nobody left to keep it from.
