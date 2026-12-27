@@ -125,6 +125,9 @@ message JoinResponse {
 // Leave Request/Response
 message LeaveRequest {
     string node_id = 1;
+    // Remove another node even if a machine that was reset is at its address and still
+    // holds floating IPs.
+    bool force = 2;
 }
 
 message LeaveResponse {

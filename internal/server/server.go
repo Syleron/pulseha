@@ -1696,6 +1696,16 @@ func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveRe
 		}, nil
 	}
 
+	if !req.Force {
+		if why := s.whyNotRemove(ctx, member.ID); why != nil {
+			s.logger.Warn("Refusing to remove a node", "node_id", member.ID, "error", why)
+			return &rpc.LeaveResponse{
+				Success: false,
+				Message: fmt.Sprintf("not removed: %v. To remove the node anyway, use --force", why),
+			}, nil
+		}
+	}
+
 	// Remote node removal - use CoordinateRemoval for cluster-wide consistency
 	s.logger.Info("Removing remote node via coordinated removal", "node_id", member.ID, "hostname", member.Hostname)
 
@@ -3300,6 +3310,15 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	if err := s.awaitConfigCurrent(ctx); err != nil {
 		return &rpc.SetModeResponse{Success: false, Message: err.Error()}, nil
 	}
+	// Before the lock, because it asks other nodes.
+	var checkedNode *membership.Member
+	if req.Mode == "active-passive" && s.currentConfig().Pulse.Mode == "active-active" {
+		var why error
+		if checkedNode, why = s.whyNotConsolidate(ctx); why != nil {
+			s.logger.Warn("Refusing to switch to active-passive", "error", why)
+			return &rpc.SetModeResponse{Success: false, Message: fmt.Sprintf("mode not changed: %v", why)}, nil
+		}
+	}
 	s.Lock()
 	defer s.Unlock()
 
@@ -3323,6 +3342,19 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 			Success: true,
 			Message: fmt.Sprintf("cluster is already in %s mode", req.Mode),
 		}, nil
+	}
+
+	// Chosen again under the lock, because the check took time (ADR-0004). Only the node
+	// it asked about may be given the group.
+	var activeNode *membership.Member
+	if req.Mode == "active-passive" {
+		activeNode = membership.ConsolidationTarget(s.memberList.MembersSnapshot(), s.leaderID)
+		if activeNode != checkedNode {
+			return &rpc.SetModeResponse{
+				Success: false,
+				Message: "mode not changed: the cluster changed while it was being checked; try again",
+			}, nil
+		}
 	}
 
 	// IP releases owed by nodes demoted below, run after s.Unlock().
@@ -3361,15 +3393,10 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	// bringing it up on the destination.
 	if req.Mode == "active-active" {
 		if !s.seedActiveActiveAssignments() {
-			s.logger.Warn("No active node found on switch to active-active; redistributing the whole group")
-			var allIPs []string
-			for _, ips := range s.config.Groups {
-				allIPs = append(allIPs, ips...)
-			}
-			if err := s.memberList.RedistributeIPs(allIPs); err != nil {
-				s.logger.Error("Failed to redistribute IPs", "error", err)
-				// Continue anyway as the mode change is already saved
-			}
+			// The coordinator's next pass finds the whole group orphaned and places it.
+			// Not placed here: that pass first asks whether a machine that was reset
+			// still holds any of it, and this would be doing it under s.Lock().
+			s.logger.Warn("No active node found on switch to active-active; leaving the group for the coordinator to place")
 		}
 	}
 
@@ -3381,7 +3408,6 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 	// from here, the node handling the request, so it happens exactly once
 	// rather than once per node reacting to the mode change.
 	if req.Mode == "active-passive" {
-		activeNode := membership.ConsolidationTarget(s.memberList.MembersSnapshot(), s.leaderID)
 		if activeNode == nil {
 			s.logger.Warn("No eligible node found to become active during mode switch")
 		} else {
@@ -3546,7 +3572,8 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 
 // seedActiveActiveAssignments records the Active node as the owner of every
 // group IP it can host, and clears the rest. It reports whether an Active node
-// was found; if not, nothing holds the group and the caller must place it.
+// was found; if not, no member holds the group, and it is left for the coordinator to
+// place.
 //
 // Callers must hold s.Lock() or s.RLock(): this reads the config maps through
 // groupIPsForNode, whose contract requires it. It takes no server lock of its own

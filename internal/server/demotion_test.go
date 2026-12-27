@@ -151,7 +151,7 @@ func TestDecisiveConfigSyncDemotesTheLocalNode(t *testing.T) {
 		t.Fatalf("ConfigSync: %v", err)
 	}
 
-	if got := ml.GetMemberByID(localID).Status; got != membership.StatusPassive {
+	if got := ml.GetMemberByID(localID).GetStatus(); got != membership.StatusPassive {
 		t.Errorf("local node status after a decisive demotion = %s, want Passive",
 			membership.StatusToString(got))
 	}
@@ -180,7 +180,7 @@ func TestEqualEpochConfigSyncDoesNotDemoteTheLocalNode(t *testing.T) {
 		t.Fatalf("ConfigSync: %v", err)
 	}
 
-	if got := ml.GetMemberByID(localID).Status; got != membership.StatusActive {
+	if got := ml.GetMemberByID(localID).GetStatus(); got != membership.StatusActive {
 		t.Errorf("local node status after an equal-epoch peer view = %s, want Active",
 			membership.StatusToString(got))
 	}
