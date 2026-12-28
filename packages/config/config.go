@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 
 	"github.com/google/uuid"
@@ -74,6 +75,12 @@ type Config struct {
 	Groups  map[string][]string    `json:"floating_ip_groups"`
 	Nodes   map[string]*Node       `json:"nodes"`
 	Plugins map[string]interface{} `json:"plugins"`
+	// Removed lists the nodes removed from the cluster, latest last. A config that only
+	// lacks a node says nothing: its sender may not have heard of the join yet, so
+	// receivers keep the node. Listed here, they drop it, and the node itself leaves.
+	//
+	// Not part of the fingerprint: a build without the field drops it from what it sends.
+	Removed []RemovedNode `json:"removed_nodes,omitempty"`
 	// Stamp is the cluster config version this content was written at: the
 	// server's Lamport clock over the config, persisted beside the content it
 	// describes so a restarted daemon resumes the clock instead of restarting it
@@ -105,6 +112,16 @@ type Config struct {
 	// cluster's config, as before #123.
 	Stamp Stamp `json:"config_stamp,omitzero"`
 	pulselock.Mutex
+}
+
+// RemovedNode is a node that was removed, and possibly joined again under the same id.
+type RemovedNode struct {
+	ID string `json:"id"`
+	// Change goes up by one with every removal and every join after it: odd is removed,
+	// even is a member again. Of two configs the higher one knows more, whichever of them
+	// has the higher version. Without it, a config that lists a node because it joined
+	// again looks the same as one whose sender has not heard of the removal.
+	Change int `json:"change"`
 }
 
 // Stamp is the persisted form of the server's config clock: the version, and
@@ -586,21 +603,21 @@ func (c *Config) Reload() (*Config, error) {
 	// in-memory state, preserving Load()'s existing semantics: keys absent
 	// from the file keep their current value, and when the disk read is
 	// skipped (test mode) the reload is a genuine no-op.
-	fresh := c.clone()
+	fresh := c.Clone()
 	if err := fresh.Load(); err != nil {
 		return nil, err
 	}
 	return fresh, nil
 }
 
-// clone returns a deep copy of the config that shares no mutable state with the
+// Clone returns a deep copy of the config that shares no mutable state with the
 // receiver.
 //
 // A shallow copy would not be enough: json.Unmarshal reuses an existing map,
 // unmarshals into the existing *Node behind a map value, and reuses a slice's
 // backing array when the capacity is sufficient. Those are exactly the
 // structures readers walk, so every one of them has to be fresh.
-func (c *Config) clone() *Config {
+func (c *Config) Clone() *Config {
 	c.Lock()
 	defer c.Unlock()
 
@@ -609,6 +626,7 @@ func (c *Config) clone() *Config {
 		Groups:  make(map[string][]string, len(c.Groups)),
 		Nodes:   make(map[string]*Node, len(c.Nodes)),
 		Plugins: make(map[string]interface{}, len(c.Plugins)),
+		Removed: slices.Clone(c.Removed),
 		Stamp:   c.Stamp,
 	}
 

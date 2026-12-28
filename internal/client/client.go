@@ -26,6 +26,7 @@ type Client struct {
 	Connection *grpc.ClientConn
 	server     rpc.ServerClient
 	cliClient  rpc.CLIClient
+	intercept  grpc.UnaryClientInterceptor
 }
 
 // ProtoFunction represents available RPC functions
@@ -194,7 +195,11 @@ func (c *Client) Connect(ip string, port string, tlsConfig *tls.Config) error {
 	if tlsConfig != nil {
 		creds = credentials.NewTLS(tlsConfig)
 	}
-	c.Connection, err = grpc.NewClient(ip+":"+port, grpc.WithTransportCredentials(creds))
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	if c.intercept != nil {
+		opts = append(opts, grpc.WithUnaryInterceptor(c.intercept))
+	}
+	c.Connection, err = grpc.NewClient(ip+":"+port, opts...)
 	if err != nil {
 		log.Error("GRPC client connection error", "error", err)
 		return fmt.Errorf("could not connect to host: %v", err)
@@ -214,6 +219,9 @@ func (c *Client) Connect(ip string, port string, tlsConfig *tls.Config) error {
 	log.Debug("Client:Connect() Connection made", "address", ip+":"+port)
 	return nil
 }
+
+// Intercept puts i around every call on the connections Connect makes from now on.
+func (c *Client) Intercept(i grpc.UnaryClientInterceptor) { c.intercept = i }
 
 // Close terminates the client connection
 func (c *Client) Close() {

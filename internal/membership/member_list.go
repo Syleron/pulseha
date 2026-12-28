@@ -11,9 +11,12 @@ import (
 	"time"
 
 	log "github.com/charmbracelet/log"
+	"github.com/syleron/pulseha/internal/client"
+	"github.com/syleron/pulseha/internal/clustertls"
 	"github.com/syleron/pulseha/internal/ipam"
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/pulselock"
+	"google.golang.org/grpc"
 )
 
 // MemberList defines our member list object
@@ -31,8 +34,8 @@ type MemberList struct {
 	//
 	// Atomic rather than guarded by this list's lock, and that is not a
 	// micro-optimisation. initializeClient reads it, and that runs under paths
-	// that already hold the write lock, as redistributeIPsLocked → BringUpIPs does, so a
-	// read lock here can never be granted and the daemon wedges. The integration
+	// that can already hold the write lock, so a read lock here might never be granted
+	// and the daemon would wedge. The integration
 	// suite found it on the first run, which the unit suite could not: nothing
 	// there drives a member all the way to dialling.
 	certDir atomic.Pointer[string]
@@ -42,6 +45,10 @@ type MemberList struct {
 	// foreign. See RetireClusterToken. Atomic for the same reason as certDir: the
 	// health checker and the HealthCheck handler both read it on every call.
 	retiredToken atomic.Pointer[retiredClusterToken]
+
+	// interceptor makes what goes around every call to a member. Atomic for the same reason
+	// as certDir. See InterceptCalls.
+	interceptor atomic.Pointer[func(clustertls.Snapshot) grpc.UnaryClientInterceptor]
 
 	// placing is closed when the latest Place has finished; nil if there was none.
 	placing atomic.Pointer[chan struct{}]
@@ -106,6 +113,19 @@ func (m *MemberList) CertDir() string {
 		return *dir
 	}
 	return ""
+}
+
+// InterceptCalls puts what make returns around every call to a member from now on. It is
+// given where to read the config, which it must not take from the member list: a call can be
+// made with this list locked.
+func (m *MemberList) InterceptCalls(make func(clustertls.Snapshot) grpc.UnaryClientInterceptor) {
+	m.interceptor.Store(&make)
+}
+
+func (m *MemberList) intercept(c *client.Client, snapshot clustertls.Snapshot) {
+	if make := m.interceptor.Load(); make != nil {
+		c.Intercept((*make)(snapshot))
+	}
 }
 
 // NewMemberList creates a new member list
@@ -244,52 +264,6 @@ func (m *MemberList) bringUpAll(work []bringUp) {
 		})
 	}
 	wg.Wait()
-}
-
-// redistributeIPsLocked places a removed member's IPs on healthy nodes.
-//
-// Requires m.Lock() held.
-func (m *MemberList) redistributeIPsLocked(failedIPs []string) error {
-	// Get available nodes for redistribution
-	availableNodes := m.getAvailableNodes()
-	if len(availableNodes) == 0 {
-		return fmt.Errorf("no available nodes for IP redistribution")
-	}
-
-	// Handle distribution based on mode
-	switch m.config.Pulse.Mode {
-	case "active-passive":
-		// In active-passive mode, find the active node or promote one
-		activeNode := m.getActiveNode()
-		if activeNode == nil {
-			// No active node, promote the first available node
-			activeNode = availableNodes[0]
-			if err := activeNode.MakeActive(failedIPs); err != nil {
-				return fmt.Errorf("failed to promote node to active: %v", err)
-			}
-		} else {
-			// Assign all IPs to the active node
-			if err := activeNode.BringUpIPs(failedIPs); err != nil {
-				return fmt.Errorf("failed to assign IPs to active node: %v", err)
-			}
-		}
-
-	case "active-active":
-		// One node at a time and with the list locked, unlike Place. Every node runs this
-		// for a removal, and a peer that finishes too soon pulls the removed node back
-		// from the one asking (docs/TEST-PLAN.md #129).
-		for _, w := range claimPlan(m.planLocked(failedIPs, availableNodes), availableNodes) {
-			if err := w.member.BringUpIPs(w.ips); err != nil {
-				// Continue with other nodes even if one fails
-				m.logger.Error("Failed to assign IPs to node", "hostname", w.member.Hostname, "error", err)
-			}
-		}
-
-	default:
-		return fmt.Errorf("invalid cluster mode: %s", m.config.Pulse.Mode)
-	}
-
-	return nil
 }
 
 // PlanPlacement decides which node each of ips goes to in active-active, node id to
@@ -748,43 +722,6 @@ func (m *MemberList) Clear() {
 	m.Members = make(map[string]*Member)
 }
 
-// RemoveMember removes a member from the list
-// The id parameter can be either a node ID or a hostname
-func (m *MemberList) RemoveMember(id string) error {
-	_ = m.AwaitPlacement(context.Background())
-	m.Lock()
-	defer m.Unlock()
-
-	member := m.Members[id]
-	if member == nil {
-		for _, candidate := range m.Members {
-			if candidate.Hostname == id {
-				member = candidate
-				break
-			}
-		}
-	}
-	if member == nil {
-		return fmt.Errorf("member with ID or hostname %s not found", id)
-	}
-	m.logger.Debug("Removing member", "id", member.ID, "hostname", member.Hostname)
-
-	// Redistribute what it held. This runs on every node, and only the coordinator
-	// clears what a failed member held once it has placed it elsewhere, so the record
-	// here can be of addresses another member serves by now.
-	if held := m.unclaimedLocked(member.GetActiveIPs(), member.ID); len(held) > 0 {
-		if err := m.redistributeIPsLocked(held); err != nil {
-			m.logger.Error("Failed to redistribute IPs for removed member", "hostname", member.Hostname, "error", err)
-		}
-	}
-
-	// TODO: Add selective connection cleanup - connections needed for voting
-	// member.Close()
-
-	delete(m.Members, member.ID)
-	return nil
-}
-
 // unclaimedLocked returns those of ips that no member claims, not counting except.
 //
 // Requires m.Lock() held.
@@ -801,12 +738,9 @@ func (m *MemberList) unclaimedLocked(ips []string, except ...string) []string {
 	return slices.DeleteFunc(slices.Clone(ips), func(ip string) bool { return claimed[ip] })
 }
 
-// ForgetMember drops a member without moving its addresses.
-//
-// For an id that is out of date rather than a node that is gone: the machine
-// rejoined under another id, or the config names it twice. RemoveMember would
-// treat its last known addresses as failed and hand them to whoever is available,
-// making that node Active with no vote.
+// ForgetMember drops a member and leaves its addresses alone. If it was serving any, the
+// coordinator finds them unserved and places them once for the whole cluster, with a vote.
+// Every node used to place them for itself when it was told of a removal.
 func (m *MemberList) ForgetMember(id string) {
 	m.Lock()
 	defer m.Unlock()

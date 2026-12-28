@@ -113,7 +113,7 @@ func TestMemberList_GetMemberByHostname(t *testing.T) {
 	assert.Nil(t, member)
 }
 
-func TestMemberList_RemoveMember(t *testing.T) {
+func TestMemberList_ForgetMember(t *testing.T) {
 	// Create a new config with test nodes
 	cfg := &config.Config{
 		Nodes: map[string]*config.Node{
@@ -141,12 +141,10 @@ func TestMemberList_RemoveMember(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Test removing existing member
-	err = memberList.RemoveMember("node1")
-	assert.NoError(t, err)
+	memberList.ForgetMember("node1")
 	assert.Equal(t, 1, len(memberList.Members))
 
 	// Test removing non-existent member
-	err = memberList.RemoveMember("node3")
-	assert.Error(t, err)
+	memberList.ForgetMember("node3")
 	assert.Equal(t, 1, len(memberList.Members))
 }

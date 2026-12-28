@@ -282,6 +282,9 @@ func (m *Member) initializeClient() (*client.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build TLS credentials for member %s: %v", m.Hostname, err)
 	}
+	if m.memberList != nil {
+		m.memberList.intercept(c.Client, m.config.Load)
+	}
 	if err := c.Connect(node.IP, node.Port, creds); err != nil {
 		return nil, fmt.Errorf("failed to connect to member %s: %v", m.Hostname, err)
 	}
@@ -480,6 +483,9 @@ func (m *Member) SetActiveIPs(ips []string) {
 func (m *Member) SetEndpoint(ip, port, hostname string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.IP == ip && m.Port == port && m.Hostname == hostname {
+		return // as it is for every member on most syncs, while others read it without the lock
+	}
 	m.IP = ip
 	m.Port = port
 	m.Hostname = hostname

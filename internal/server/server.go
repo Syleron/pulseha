@@ -402,6 +402,14 @@ type Server struct {
 	// config.CONFIG_LOCATION past the end of the test that started it.
 	asyncReconfigures sync.WaitGroup
 
+	// leaving is set while leaveSoon is at work.
+	leaving atomic.Bool
+	// leftAs is the id this node last left a cluster with. A config sent before it had left
+	// can arrive when it no longer has an id to be recognised by.
+	leftAs atomic.Pointer[string]
+	// dropping is set while leaveCluster runs.
+	dropping atomic.Bool
+
 	// configRepairs is the same bound for the repair pulls startConfigRepair
 	// spawns. A repair outlives a short test easily -- it makes a gRPC round trip
 	// to the coordinator -- and the race detector catches it writing as the test's
@@ -466,6 +474,7 @@ func NewServer(cfg *config.Config, logger *log.Logger, memberList *membership.Me
 
 	// Set server reference in health checker
 	healthCheck.SetServerReference(s)
+	memberList.InterceptCalls(s.asThisNode)
 
 	return s
 }
@@ -851,7 +860,7 @@ func (s *Server) Stop() {
 	// Best-effort convergence hint: broadcast we're going down so peers can elect a new active
 	func() {
 		// Build states with local set to Unknown; clear leader to allow election
-		localID, _ := s.config.GetLocalNodeUUID()
+		localID, _ := s.currentConfig().GetLocalNodeUUID()
 		states := getStatusMap()
 		membersSnapshot := s.memberList.MembersSnapshot()
 		for id, m := range membersSnapshot {
@@ -868,8 +877,8 @@ func (s *Server) Stop() {
 	// Gather local VIPs to tear down without holding the server lock
 	ifaceToIPs := getStringSliceMap()
 	defer putStringSliceMap(ifaceToIPs)
-	if s.config != nil {
-		if localID, err := s.config.GetLocalNodeUUID(); err == nil {
+	if cfg := s.currentConfig(); cfg != nil {
+		if localID, err := cfg.GetLocalNodeUUID(); err == nil {
 			s.RLock()
 			if node := s.config.Nodes[localID]; node != nil {
 				for iface, groups := range node.IPGroups {
@@ -932,7 +941,7 @@ func (s *Server) Stop() {
 	s.cliServer = nil
 	s.Unlock()
 	if oldSrv != nil {
-		oldSrv.GracefulStop()
+		s.stopServing(oldSrv, leaveServingLimit)
 	}
 	if oldCli != nil {
 		oldCli.GracefulStop()
@@ -1211,6 +1220,16 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	s.clusterInitMu.Lock()
 	defer s.clusterInitMu.Unlock()
 
+	// The cluster that the caller is let into. This node can leave it meanwhile.
+	held := s.currentConfig()
+	left := func() *rpc.JoinResponse {
+		s.logger.Warn("Refusing join: this node is leaving the cluster", "hostname", req.Hostname)
+		return &rpc.JoinResponse{Success: false, Message: "this node is leaving the cluster; join through another one"}
+	}
+	if s.dropping.Load() {
+		return left(), nil
+	}
+
 	// Check if this is initial cluster creation
 	if s.memberList.GetMemberCount() == 0 && req.Token == "" {
 		if req.Witness {
@@ -1267,7 +1286,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	// Validate cluster token for existing cluster
 	if os.Getenv("PULSEHA_TEST") != "true" {
 		s.logger.Debugf("Validating cluster token for join...")
-		clusterToken := s.config.Pulse.ClusterToken // Direct read - config token shouldn't change during join
+		clusterToken := held.Pulse.ClusterToken
 
 		// Fingerprints, not tokens (#113). This line is the reason an operator
 		// turns debug on -- a join that will not authenticate -- so it is exactly
@@ -1303,9 +1322,9 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 
 	// The Witness rules, checked before anything is touched for the same reason
 	// the bind address is: refusing later would leave the member behind.
-	s.config.Lock()
-	refusal := witnessJoinRefusal(s.config.Nodes, req)
-	s.config.Unlock()
+	held.Lock()
+	refusal := witnessJoinRefusal(held.Nodes, req)
+	held.Unlock()
 	if refusal != "" {
 		s.logger.Warn("Refusing join", "hostname", req.Hostname, "witness", req.Witness, "reason", refusal)
 		return &rpc.JoinResponse{Success: false, Message: refusal}, nil
@@ -1332,16 +1351,19 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	}
 	s.logger.Debugf("Member %s added to member list successfully", nodeID)
 
-	// Add node to config (need to lock config access)
-	s.logger.Debugf("About to update config...")
-	// Use config's lock instead of server's lock to avoid deadlock
-	s.config.Lock()
-	s.logger.Debugf("Config lock acquired, updating nodes...")
-	if s.config.Nodes == nil {
-		s.config.Nodes = make(map[string]*config.Node)
+	// Add node to config. The server lock is held to the end of the save, so that a removal
+	// or a peer's config cannot put another config in place meanwhile.
+	s.Lock()
+	if s.config.Pulse.LocalNode != held.Pulse.LocalNode {
+		s.Unlock()
+		s.memberList.ForgetMember(nodeID)
+		s.clearMembersIfLeft()
+		return left(), nil
 	}
+	next := s.config.Clone()
+	var replaced []string
 	// Deduplicate any existing node with same hostname or IP:Port
-	for existingID, existing := range s.config.Nodes {
+	for existingID, existing := range next.Nodes {
 		if existing == nil {
 			continue
 		}
@@ -1349,12 +1371,15 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 		// out of the count is always one that goes.
 		if existingID != nodeID && joinReplaces(req, existingID, existing) {
 			s.logger.Warn("Join detected duplicate node entry; replacing existing entry", "existing_id", existingID, "hostname", existing.Hostname, "ip", existing.IP, "port", existing.Port, "new_id", nodeID)
-			delete(s.config.Nodes, existingID)
-			// Also remove from member list to avoid stale member
-			s.memberList.ForgetMember(existingID)
+			delete(next.Nodes, existingID)
+			replaced = append(replaced, existingID)
 		}
 	}
-	s.config.Nodes[nodeID] = &config.Node{
+	// Before it is listed. An id that is new to this node has nothing to outrank.
+	if next.Nodes[nodeID] != nil || changeOf(next.Removed, nodeID) > 0 {
+		next.Removed = recordChange(next.Removed, nodeID, false)
+	}
+	next.Nodes[nodeID] = &config.Node{
 		Hostname: req.Hostname,
 		IP:       req.BindIp,
 		Port:     req.BindPort,
@@ -1370,22 +1395,25 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 		// to the same place, not a failure to reject (#111 step 3).
 		TLSCert: strings.TrimSpace(req.TlsCert),
 	}
-	s.logger.Debugf("Config updated, releasing config lock...")
-	s.config.Unlock()
-	s.logger.Debugf("Config lock released")
-
-	s.logger.Infof("Successfully joined node %s (ID: %s) to cluster", req.Hostname, nodeID)
+	s.config = next
 
 	// Save the config synchronously to ensure it's available for health checks
-	s.logger.Debugf("Saving config with new member %s...", nodeID)
-	if err := s.config.Save(); err != nil {
+	if err := next.Save(); err != nil {
 		s.logger.Error("Failed to save config after successful join", "error", err)
 		// Still return success since member was added to memberList
 	} else {
 		s.logger.Debugf("Config saved successfully after node %s joined", req.Hostname)
-		// Defer/best-effort broadcast in a goroutine to avoid blocking join RPC
+		// The broadcaster sends it, so this does not block the join RPC
 		s.markConfigDirty()
 	}
+	s.Unlock()
+	s.memberList.UpdateConfig(next)
+	// Also remove from member list to avoid stale member
+	for _, id := range replaced {
+		s.memberList.ForgetMember(id)
+	}
+	s.clearMembersIfLeft()
+	s.logger.Infof("Successfully joined node %s (ID: %s) to cluster", req.Hostname, nodeID)
 
 	// Post-join: ensure health checker is running and member list is initialized promptly (async)
 	go func() {
@@ -1393,6 +1421,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 		if err := s.loadInitialMembers(s.currentConfig()); err != nil {
 			s.logger.Warn("Join receiver failed to load members immediately", "error", err)
 		}
+		s.clearMembersIfLeft()
 	}()
 
 	// Trigger a quick convergence broadcast asynchronously
@@ -1408,7 +1437,11 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 
 	// Marshal the full cluster configuration to send to the joining node
 	s.logger.Info("JOIN: Preparing cluster configuration for joining node", "nodeID", nodeID)
+	s.RLock()
+	s.config.Lock()
 	configBytes, err := json.Marshal(s.config)
+	s.config.Unlock()
+	s.RUnlock()
 	if err != nil {
 		s.logger.Error("JOIN: Failed to marshal cluster config for join response", "error", err)
 		// Still allow join even if config sync fails - it will sync later
@@ -1594,13 +1627,14 @@ func (s *Server) Join(ctx context.Context, req *rpc.JoinRequest) (*rpc.JoinRespo
 func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveResponse, error) {
 	s.logger.Info("Received CLI Leave request", "node_id", req.NodeId)
 
-	if !s.config.ClusterCheck() {
+	cfg := s.currentConfig()
+	if !cfg.ClusterCheck() {
 		return &rpc.LeaveResponse{Success: false, Message: "no cluster configured; nothing to leave"}, nil
 	}
 
 	// If no node_id provided, default to local node
 	if req.NodeId == "" {
-		if id, err := s.config.GetLocalNodeUUID(); err == nil {
+		if id, err := cfg.GetLocalNodeUUID(); err == nil {
 			req.NodeId = id
 		} else {
 			return &rpc.LeaveResponse{Success: false, Message: "Unable to determine local node: " + err.Error()}, nil
@@ -1617,7 +1651,7 @@ func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveRe
 	}
 
 	// We can't leave ourself from a cluster
-	localNodeID, err := s.config.GetLocalNodeUUID()
+	localNodeID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
 		return &rpc.LeaveResponse{
 			Success: false,
@@ -1625,170 +1659,8 @@ func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveRe
 		}, nil
 	}
 
-	// If this is the local node, we need to stop the server
 	if member.ID == localNodeID {
-		s.logger.Info("Leaving cluster as local node")
-
-		// Snapshot peers and VIPs without holding the server lock
-		var peers []struct {
-			id   string
-			ip   string
-			port string
-		}
-		ifaceToIPs := make(map[string][]string)
-		func() {
-			s.RLock()
-			defer s.RUnlock()
-			for id, node := range s.config.Nodes {
-				if id == localNodeID || node == nil {
-					continue
-				}
-				peers = append(peers, struct {
-					id   string
-					ip   string
-					port string
-				}{id: id, ip: node.IP, port: node.Port})
-			}
-			if node := s.config.Nodes[localNodeID]; node != nil {
-				for iface, groups := range node.IPGroups {
-					var ips []string
-					for _, g := range groups {
-						if gips, ok := s.config.Groups[g]; ok {
-							ips = append(ips, gips...)
-						}
-					}
-					if len(ips) > 0 {
-						copied := make([]string, len(ips))
-						copy(copied, ips)
-						ifaceToIPs[iface] = copied
-					}
-				}
-			}
-		}()
-
-		// Deterministic removal: contact a peer to coordinate the cluster-wide removal
-		// This ensures all nodes are updated before we leave
-		var coordinated bool
-		var lastErr error
-
-		// If we're the last node in the cluster, no coordination is needed
-		if len(peers) == 0 {
-			s.logger.Info("Last node in cluster - no coordination needed")
-			coordinated = true
-		} else {
-			for _, peer := range peers {
-				s.logger.Info("Requesting cluster-coordinated removal", "coordinator", peer.id)
-				remoteClient, err := client.New()
-				if err != nil {
-					s.logger.Warn("Failed to create client for coordinator", "peer", peer.id, "error", err)
-					lastErr = err
-					continue
-				}
-				if err := s.dialPeer(remoteClient, peer.ip, peer.port); err != nil {
-					s.logger.Warn("Failed to connect to coordinator", "peer", peer.id, "error", err)
-					remoteClient.Close()
-					lastErr = err
-					continue
-				}
-
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				resp, err := remoteClient.Server().CoordinateRemoval(ctx, &rpc.CoordinateRemovalRequest{NodeId: localNodeID})
-				cancel()
-				remoteClient.Close()
-
-				if err != nil {
-					s.logger.Warn("Failed to coordinate removal with peer", "peer", peer.id, "error", err)
-					lastErr = err
-					continue
-				}
-
-				if !resp.Success {
-					s.logger.Warn("Peer rejected removal coordination", "peer", peer.id, "message", resp.Message)
-					lastErr = fmt.Errorf("removal rejected: %s", resp.Message)
-					continue
-				}
-
-				s.logger.Info("Cluster-coordinated removal successful", "coordinator", peer.id, "updated_nodes", resp.UpdatedNodes)
-				coordinated = true
-				break
-			}
-		}
-
-		// If coordination failed with all peers, fail the leave operation
-		if !coordinated {
-			if lastErr != nil {
-				return &rpc.LeaveResponse{
-					Success: false,
-					Message: fmt.Sprintf("Failed to coordinate cluster removal: %v", lastErr),
-				}, nil
-			}
-			return &rpc.LeaveResponse{
-				Success: false,
-				Message: "No peers available to coordinate removal",
-			}, nil
-		}
-
-		// Stop background workers after successful coordination
-		if s.healthCheck != nil {
-			s.healthCheck.Stop()
-		}
-		if s.ipMonitor != nil {
-			s.ipMonitor.Stop()
-		}
-
-		// What it was still sharing out as the coordinator would come up after the drop below.
-		_ = s.memberList.AwaitPlacement(context.Background())
-
-		// Best-effort: drop all configured VIPs on local node directly via network package
-		for iface, ips := range ifaceToIPs {
-			for _, ip := range ips {
-				_ = network.BringIPdown(iface, ip)
-			}
-		}
-
-		// Remove all members from member list locally (leave into clean, non-clustered state)
-		s.memberList.Clear()
-
-		// Wipe local cluster configuration (nodes and groups) and clear local
-		// identifiers, under the server lock.
-		//
-		// These four ran unguarded. Worth being precise about why, because a
-		// flow-insensitive read of this function suggests otherwise: the
-		// s.RLock() above is inside a func(){...}() whose deferred unlock fires
-		// when that closure returns, so by here nothing is held at all.
-		//
-		// s.Lock() rather than s.config.Lock(), for local consistency: the
-		// closure above reads s.config.Nodes under the server lock, so the read
-		// and the write in this one function now use the same mutex. Which lock
-		// owns the config's contents cluster-wide is genuinely undecided --
-		// thirty-seven writes across four incompatible disciplines -- and is its
-		// own ticket rather than something to settle in passing here.
-		//
-		// Scoped to the four assignments. Save() writes to disk and takes the
-		// config's own lock; holding the server lock across it would stall every
-		// other operation on this daemon for a file write, which is #4/#8's
-		// lesson.
-		s.Lock()
-		s.config.Nodes = make(map[string]*config.Node)
-		s.config.Groups = make(map[string][]string)
-		s.config.Pulse.LocalNode = ""
-		s.config.Pulse.ClusterToken = ""
-		s.Unlock()
-
-		if err := s.config.Save(); err != nil {
-			s.logger.Warn("Failed to save config after leave", "error", err)
-		}
-
-		// Stop the cluster (inter-node) gRPC server only; keep CLI server alive for further config
-		if s.grpcServer != nil {
-			s.grpcServer.GracefulStop()
-			s.grpcServer, s.grpcServerTLS = nil, false
-		}
-
-		return &rpc.LeaveResponse{
-			Success: true,
-			Message: "Successfully left the cluster",
-		}, nil
+		return s.leaveAsLocalNode()
 	}
 
 	if !req.Force {
@@ -1801,32 +1673,9 @@ func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveRe
 		}
 	}
 
-	// Remote node removal - use CoordinateRemoval for cluster-wide consistency
-	s.logger.Info("Removing remote node via coordinated removal", "node_id", member.ID, "hostname", member.Hostname)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	// Call CoordinateRemoval locally (this node becomes the coordinator)
-	resp, err := s.CoordinateRemoval(ctx, &rpc.CoordinateRemovalRequest{NodeId: member.ID})
-	if err != nil {
-		return &rpc.LeaveResponse{
-			Success: false,
-			Message: fmt.Sprintf("Failed to coordinate removal: %v", err),
-		}, nil
-	}
-
-	if !resp.Success {
-		return &rpc.LeaveResponse{
-			Success: false,
-			Message: resp.Message,
-		}, nil
-	}
-
-	return &rpc.LeaveResponse{
-		Success: true,
-		Message: resp.Message,
-	}, nil
+	s.logger.Info("Removing remote node", "node_id", member.ID, "hostname", member.Hostname)
+	removed := s.removeNode(ctx, member.ID, true, req.Force)
+	return &rpc.LeaveResponse{Success: removed.Success, Message: removed.Message}, nil
 }
 
 // Promote handles the CLI Promote RPC call
@@ -2854,219 +2703,9 @@ func (s *Server) HealthCheck(ctx context.Context, req *rpc.HealthCheckRequest) (
 	}, nil
 }
 
-// Remove removes a node from the cluster
-func (s *Server) Remove(ctx context.Context, req *rpc.RemoveRequest) (*rpc.RemoveResponse, error) {
-	s.logger.Infof("Received remove request for node ID: %s", req.NodeId)
-
-	if req.NodeId == "" {
-		return &rpc.RemoveResponse{
-			Success: false,
-			Message: "node_id is required",
-		}, nil
-	}
-
-	// Get the member
-	member := s.memberList.GetMemberByID(req.NodeId)
-	if member == nil {
-		return &rpc.RemoveResponse{
-			Success: false,
-			Message: fmt.Sprintf("Node not found with ID: %s", req.NodeId),
-		}, nil
-	}
-
-	// Remove the node from our member list
-	if err := s.memberList.RemoveMember(member.ID); err != nil {
-		s.logger.Error("Failed to remove member", "error", err)
-		return &rpc.RemoveResponse{
-			Success: false,
-			Message: "Failed to remove member: " + err.Error(),
-		}, nil
-	}
-
-	// Update our config to remove the node
-	delete(s.config.Nodes, member.ID)
-
-	// Persist the updated configuration
-	if err := s.config.Save(); err != nil {
-		s.logger.Error("Failed to save config after removing node", "error", err)
-		return &rpc.RemoveResponse{
-			Success: false,
-			Message: fmt.Sprintf("failed to save config: %v", err),
-		}, nil
-	}
-
-	// Success
-	return &rpc.RemoveResponse{
-		Success: true,
-		Message: fmt.Sprintf("Successfully removed node %s from the cluster", req.NodeId),
-	}, nil
-}
-
-// CoordinateRemoval handles a coordinated node removal request using quorum consensus.
-// The coordinator broadcasts the removal to all other cluster members and requires
-// a majority (quorum) to acknowledge the removal. This allows the cluster to make
-// progress even when some nodes are unavailable.
-func (s *Server) CoordinateRemoval(ctx context.Context, req *rpc.CoordinateRemovalRequest) (*rpc.CoordinateRemovalResponse, error) {
-	s.logger.Info("Received coordinated removal request", "node_id", req.NodeId)
-
-	if req.NodeId == "" {
-		return &rpc.CoordinateRemovalResponse{
-			Success: false,
-			Message: "node_id is required",
-		}, nil
-	}
-
-	// Validate the node exists
-	member := s.memberList.GetMemberByID(req.NodeId)
-	if member == nil {
-		return &rpc.CoordinateRemovalResponse{
-			Success: false,
-			Message: fmt.Sprintf("Node not found with ID: %s", req.NodeId),
-		}, nil
-	}
-
-	localNodeID, _ := s.config.GetLocalNodeUUID()
-
-	// Get all peers (excluding the node being removed and ourselves)
-	s.RLock()
-	var peers []struct {
-		id      string
-		ip      string
-		port    string
-		counted bool
-	}
-	// The Witness is told about the removal like any member, since it holds the
-	// config too, but it is not part of the cluster's size and its
-	// acknowledgement is not part of the quorum (ADR-0008).
-	totalClusterSize := config.CountedNodeCount(s.config.Nodes)
-	removedIsCounted := !s.config.Nodes[req.NodeId].IsWitness()
-	for id, node := range s.config.Nodes {
-		if id == req.NodeId || id == localNodeID || node == nil {
-			continue
-		}
-		peers = append(peers, struct {
-			id      string
-			ip      string
-			port    string
-			counted bool
-		}{id: id, ip: node.IP, port: node.Port, counted: !node.IsWitness()})
-	}
-	s.RUnlock()
-
-	// Calculate quorum requirement: majority of the cluster AFTER the node is removed
-	// If we have 4 nodes and removing 1, quorum is majority of remaining 3 = 2
-	remainingNodes := totalClusterSize
-	if removedIsCounted {
-		remainingNodes-- // Excluding the node being removed
-	}
-	requiredQuorum := (remainingNodes / 2) + 1
-
-	s.logger.Info("Quorum-based removal initiated",
-		"total_cluster_size", totalClusterSize,
-		"remaining_after_removal", remainingNodes,
-		"required_quorum", requiredQuorum)
-
-	// Broadcast removal to all peers
-	var updatedCount int32
-	var failedNodes []string
-
-	for _, peer := range peers {
-		s.logger.Info("Broadcasting removal to peer", "peer_id", peer.id)
-		remoteClient, err := client.New()
-		if err != nil {
-			s.logger.Warn("Failed to create client for peer", "peer", peer.id, "error", err)
-			failedNodes = append(failedNodes, peer.id)
-			continue
-		}
-
-		if err := s.dialPeer(remoteClient, peer.ip, peer.port); err != nil {
-			s.logger.Warn("Failed to connect to peer", "peer", peer.id, "error", err)
-			remoteClient.Close()
-			failedNodes = append(failedNodes, peer.id)
-			continue
-		}
-
-		pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		resp, err := remoteClient.Server().Remove(pctx, &rpc.RemoveRequest{NodeId: req.NodeId})
-		pcancel()
-		remoteClient.Close()
-
-		if err != nil {
-			s.logger.Warn("Failed to send removal to peer", "peer", peer.id, "error", err)
-			failedNodes = append(failedNodes, peer.id)
-			continue
-		}
-
-		if !resp.Success {
-			s.logger.Warn("Peer rejected removal", "peer", peer.id, "message", resp.Message)
-			failedNodes = append(failedNodes, peer.id)
-			continue
-		}
-
-		s.logger.Info("Peer successfully removed node", "peer", peer.id)
-		if peer.counted {
-			updatedCount++
-		}
-	}
-
-	// Count ourselves (coordinator) as updated
-	updatedCount++
-
-	// Check if we achieved quorum
-	if updatedCount < int32(requiredQuorum) {
-		s.logger.Warn("Failed to achieve quorum for removal",
-			"updated_count", updatedCount,
-			"required_quorum", requiredQuorum,
-			"failed_nodes", len(failedNodes))
-
-		return &rpc.CoordinateRemovalResponse{
-			Success:      false,
-			Message:      fmt.Sprintf("Quorum not met: only %d of %d required nodes acknowledged removal", updatedCount, requiredQuorum),
-			UpdatedNodes: updatedCount,
-			FailedNodes:  failedNodes,
-		}, nil
-	}
-
-	// Quorum achieved - now commit the removal locally
-	if err := s.memberList.RemoveMember(member.ID); err != nil {
-		s.logger.Error("Failed to remove member locally after quorum", "error", err)
-		return &rpc.CoordinateRemovalResponse{
-			Success: false,
-			Message: "Failed to remove member: " + err.Error(),
-		}, nil
-	}
-
-	delete(s.config.Nodes, member.ID)
-
-	if err := s.config.Save(); err != nil {
-		s.logger.Error("Failed to save config after quorum removal", "error", err)
-		return &rpc.CoordinateRemovalResponse{
-			Success: false,
-			Message: fmt.Sprintf("failed to save local config: %v", err),
-		}, nil
-	}
-
-	// Log which nodes failed (for operator awareness)
-	if len(failedNodes) > 0 {
-		s.logger.Warn("Removal succeeded with quorum, but some nodes were unreachable",
-			"updated_count", updatedCount,
-			"failed_nodes", failedNodes)
-
-		return &rpc.CoordinateRemovalResponse{
-			Success:      true,
-			Message:      fmt.Sprintf("Node %s removed with quorum (%d/%d nodes), %d unreachable: %v", req.NodeId, updatedCount, remainingNodes, len(failedNodes), failedNodes),
-			UpdatedNodes: updatedCount,
-			FailedNodes:  failedNodes,
-		}, nil
-	}
-
-	return &rpc.CoordinateRemovalResponse{
-		Success:      true,
-		Message:      fmt.Sprintf("Node %s successfully removed from all %d cluster members", req.NodeId, updatedCount),
-		UpdatedNodes: updatedCount,
-		FailedNodes:  []string{},
-	}, nil
-}
+// reconfigureServingLimit is how long Reconfigure waits for the calls in progress. Long, because
+// one can be bringing up a whole group.
+const reconfigureServingLimit = 30 * time.Second
 
 // Reconfigure updates the server configuration in real-time. Serialized via
 // reconfigureMu so concurrent callers (e.g. ConfigSync-triggered reconfigures)
@@ -3177,7 +2816,7 @@ func (s *Server) Reconfigure() error {
 		s.Unlock()
 		if oldSrv != nil {
 			s.logger.Debug("Stopping existing gRPC server...")
-			oldSrv.GracefulStop()
+			s.stopServing(oldSrv, reconfigureServingLimit)
 		}
 
 		// The replacement instance is startClusterListener's to build. It was
@@ -3356,9 +2995,15 @@ func (s *Server) refreshLocalMonitorExpectedIPs() {
 		heldOn = ipInventoryLookup(inventory)
 	}
 
+	// A change to a group or an assignment edits the config in place.
+	expected := make(map[string][]string)
+	s.RLock()
 	for iface := range node.IPGroups {
-		s.logger.Debug("REFRESH: Processing interface", "iface", iface, "groups", node.IPGroups[iface])
-		ifaceIPs := s.expectedIfaceIPs(localID, iface)
+		expected[iface] = s.expectedIfaceIPs(localID, iface)
+	}
+	s.RUnlock()
+	for iface, ifaceIPs := range expected {
+		s.logger.Debug("REFRESH: Processing interface", "iface", iface)
 		s.ipMonitor.ClearExpectedIPs(iface)
 		if len(ifaceIPs) > 0 {
 			s.logger.Info("REFRESH: Updating expected IPs for Active node", "iface", iface, "ips", ifaceIPs)
@@ -3907,8 +3552,12 @@ func (s *Server) CreateGroup(ctx context.Context, req *rpc.CreateGroupRequest) (
 		s.config.Groups = make(map[string][]string)
 	}
 
-	// Create new empty group
+	// Create new empty group. Under the config's lock as well, here and wherever a group or
+	// its assignment changes: the IP monitor reads them under that one alone, and a map that
+	// is written while it is read ends the daemon.
+	s.config.Lock()
 	s.config.Groups[req.Name] = make([]string, 0)
+	s.config.Unlock()
 
 	// Save config
 	if err := s.config.Save(); err != nil {
@@ -4067,12 +3716,16 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 	// The config is the record of intent and the IP monitor's ENFORCE pass is what
 	// puts the address on an interface, so committing first is what makes the
 	// returned status describe the committed state.
+	s.config.Lock()
 	s.config.Groups[req.GroupName] = append(s.config.Groups[req.GroupName], ipToUse)
+	s.config.Unlock()
 	if err := s.config.Save(); err != nil {
 		// Roll the append back so the in-memory config still matches the disk
 		// we failed to write, and nothing broadcasts a change that did not land.
 		group := s.config.Groups[req.GroupName]
+		s.config.Lock()
 		s.config.Groups[req.GroupName] = group[:len(group)-1]
+		s.config.Unlock()
 		s.logger.Error("Failed to save config", "error", err)
 		return &rpc.AddIPToGroupResponse{
 			Success:  false,
@@ -4639,7 +4292,9 @@ func (s *Server) commitIPRemoval(groupName, exactIP string) error {
 		return nil
 	}
 
+	s.config.Lock()
 	s.config.Groups[groupName] = updated
+	s.config.Unlock()
 	if err := s.config.Save(); err != nil {
 		return err
 	}
@@ -4705,7 +4360,9 @@ func (s *Server) AssignGroupToNode(ctx context.Context, req *rpc.AssignGroupRequ
 	}
 
 	// Add group to interface
+	s.config.Lock()
 	node.IPGroups[req.Interface] = append(node.IPGroups[req.Interface], req.GroupName)
+	s.config.Unlock()
 
 	// Save config
 	if err := s.config.Save(); err != nil {
@@ -4888,12 +4545,14 @@ func (s *Server) commitGroupUnassign(req *rpc.UnassignGroupRequest) (*rpc.Unassi
 	target := s.planGroupUnassignRelease(req.GroupName, req.NodeId, req.Interface)
 
 	// Remove group from slice
+	s.config.Lock()
 	node.IPGroups[req.Interface] = append(groups[:groupIndex], groups[groupIndex+1:]...)
 
 	// If interface has no more groups, remove the entry
 	if len(node.IPGroups[req.Interface]) == 0 {
 		delete(node.IPGroups, req.Interface)
 	}
+	s.config.Unlock()
 
 	// Save config
 	if err := s.config.Save(); err != nil {
@@ -5120,6 +4779,7 @@ func (s *Server) beginGroupDeletion(req *rpc.DeleteGroupRequest) (*rpc.DeleteGro
 	targets := s.planGroupRelease(req.GroupName)
 
 	var warnings []string
+	s.config.Lock()
 	for _, node := range s.config.Nodes {
 		for iface := range node.IPGroups {
 			groups := node.IPGroups[iface]
@@ -5136,6 +4796,7 @@ func (s *Server) beginGroupDeletion(req *rpc.DeleteGroupRequest) (*rpc.DeleteGro
 			}
 		}
 	}
+	s.config.Unlock()
 
 	if err := s.config.Save(); err != nil {
 		s.logger.Error("Failed to save config", "error", err)
@@ -5156,7 +4817,9 @@ func (s *Server) commitGroupDeletion(groupName string) error {
 	s.Lock()
 	defer s.Unlock()
 
+	s.config.Lock()
 	delete(s.config.Groups, groupName)
+	s.config.Unlock()
 	if err := s.config.Save(); err != nil {
 		return err
 	}
@@ -5895,6 +5558,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		incomingStamp        configStamp
 		incomingConfigHash   string
 		repairFor            string
+		incomingRemoved      []config.RemovedNode
 	)
 	// Defer cleanup of any allocated maps
 	defer func() {
@@ -5914,6 +5578,8 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			ConfigOrigin    string            `json:"config_origin"`
 			ConfigHash      string            `json:"config_hash"`
 			RepairFor       string            `json:"repair_for"`
+
+			Removed []config.RemovedNode `json:"removed_nodes"`
 		}
 		var e enhanced
 		if err := json.Unmarshal(req.Config, &e); err == nil {
@@ -5931,6 +5597,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			senderActiveIPs = e.SenderActiveIPs
 			incomingConfigHash = e.ConfigHash
 			repairFor = e.RepairFor
+			incomingRemoved = e.Removed
 			// A binary that versions configs but does not name the origin gets the
 			// sender treated as the origin — right for a direct mutation broadcast,
 			// and the pre-origin behaviour otherwise.
@@ -5940,6 +5607,16 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			}
 			incomingStamp = configStamp{version: e.ConfigVersion, origin: origin}
 		}
+	}
+
+	// Removed and still running, on an older build: a newer one is refused before it gets
+	// here (refuseRemoved). What it sends would bring it back.
+	if removed := s.removedAt(senderID); removed > changeOf(incomingRemoved, senderID) {
+		s.logger.Debug("CONFIG_SYNC: refusing a node that was removed from the cluster", "sender", senderID)
+		return &rpc.ConfigSyncResponse{
+			Success: false,
+			Message: permanentRejectionPrefix + "the sender was removed from this cluster",
+		}, nil
 	}
 
 	// The Witness never speaks for anyone's state. It sees both sides of a
@@ -5997,6 +5674,16 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			}, nil
 		}
 
+		// Whatever its version. Two nodes that remove one each at the same moment publish
+		// competing versions, and both nodes are to go. An old removal does not outrank the
+		// join after it, which is counted.
+		cur := s.currentConfig()
+		if gone := changeOf(incomingRemoved, cur.Pulse.LocalNode); cur.Pulse.LocalNode != "" &&
+			isRemoval(gone) && gone > changeOf(cur.Removed, cur.Pulse.LocalNode) {
+			s.leaveSoon(cur.Pulse.LocalNode, gone, "told so by "+senderID)
+			return &rpc.ConfigSyncResponse{Success: true, Message: leavingClusterMessage}, nil
+		}
+
 		// Drop a snapshot the sender has already superseded. ConfigSync applies a
 		// carried group wholesale, and since defect #43 applies its absence too, so
 		// an older snapshot delivered late used to overwrite a newer one with no way
@@ -6035,7 +5722,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 
 		// One snapshot of the live pointer for every preserve-read below, so a
 		// concurrent Reconfigure swapping it cannot be observed mid-function.
-		cur := s.currentConfig()
+		cur = s.currentConfig()
 
 		// Create a new config instance to hold incoming cluster-wide configuration
 		newConfig := &config.Config{}
@@ -6049,8 +5736,14 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					fmt.Sprintf("failed to unmarshal configuration: %v", err),
 			}, nil
 		}
+		// What a node holds after it left. An older build can still send it, without a
+		// version, and it would take every group from this node.
+		if len(newConfig.Nodes) == 0 {
+			s.logger.Warn("CONFIG_SYNC: refusing a config that names no node", "sender", senderID)
+			return &rpc.ConfigSyncResponse{Success: false, Message: permanentRejectionPrefix + errNoNodes.Error()}, nil
+		}
 
-		reassertOwnID := false
+		reassertOwnID, ownEntryAdded := false, false
 		var superseded []string
 		// Preserve the local node identity from our existing configuration to avoid adopting remote LocalNode
 		prevLocalID := cur.Pulse.LocalNode
@@ -6066,6 +5759,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					// Shallow copy to avoid aliasing
 					copied := *existing
 					newConfig.Nodes[prevLocalID] = &copied
+					ownEntryAdded = true
 
 					// The sender may not have heard that this node rejoined, and
 					// names it by the id it had before. Left there, every member
@@ -6149,6 +5843,14 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		prevMode := cur.Pulse.Mode
 
 		s.Lock()
+
+		// This node has left, a moment ago or since this was sent. The config would put it
+		// back in, without an id.
+		if left := s.leftAs.Load(); left != nil && s.config.Pulse.LocalNode == "" &&
+			(newConfig.Nodes[*left] != nil || changeOf(incomingRemoved, *left) > 0) {
+			s.Unlock()
+			return &rpc.ConfigSyncResponse{Success: true, Message: leavingClusterMessage}, nil
+		}
 
 		// Re-check now the write lock is held. The guard above ran before it, and a
 		// local mutation takes s.Lock(), bumps the version and edits the config in
@@ -6259,11 +5961,33 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// above, for the same reason.
 		localNodeID, _ := s.config.GetLocalNodeUUID()
 		reassertOwnMaintenance := false
+		// Who is a member follows the counts and not the version: a config can be newer
+		// and still come from a node that had not heard of a removal, or of a join after
+		// one. What it lacks is put right here, and published: see reassertMembers below.
+		var reassertMembers []string
+		newConfig.Removed = mergeRemoved(s.config.Removed, incomingRemoved)
+		for _, r := range newConfig.Removed {
+			if isRemoval(r.Change) && newConfig.Nodes[r.ID] != nil {
+				delete(newConfig.Nodes, r.ID)
+				reassertMembers = append(reassertMembers, r.ID)
+			}
+		}
 		for nodeID, existing := range s.config.Nodes {
 			if existing == nil {
 				continue
 			}
 			nIncoming, ok := newConfig.Nodes[nodeID]
+			change := changeOf(newConfig.Removed, nodeID)
+			if isRemoval(change) {
+				s.logger.Info("CONFIG_SYNC: node was removed from the cluster",
+					"hostname", existing.Hostname, "node_id", nodeID, "sender", senderID)
+				superseded = append(superseded, nodeID)
+				continue
+			}
+			lacked := !ok || nIncoming == nil || ownEntryAdded && nodeID == prevLocalID
+			if lacked && change > changeOf(incomingRemoved, nodeID) {
+				reassertMembers = append(reassertMembers, nodeID)
+			}
 			if !ok || nIncoming == nil {
 				// The same machine under another id left and joined again. Keeping
 				// the old id too left the choice to loadInitialMembers, which cannot
@@ -6275,7 +5999,8 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					superseded = append(superseded, nodeID)
 					continue
 				}
-				// Keep existing node entirely if absent
+				// Keep existing node entirely if absent. Absence is not a removal: the
+				// sender may not have heard of a join yet. Config.Removed says so.
 				copied := *existing
 				if copied.IPGroups != nil {
 					copiedGroups := make(map[string][]string, len(copied.IPGroups))
@@ -6389,7 +6114,11 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			s.logger.Info("CONFIG_SYNC: publishing this node's maintenance flag, which the adopted config carried differently",
 				"sender", senderID, "adopted_version", incomingStamp.version, "adopted_origin", incomingStamp.origin)
 		}
-		if reassertOwnID || reassertOwnCert || reassertOwnWitness || reassertOwnMaintenance {
+		if len(reassertMembers) > 0 {
+			s.logger.Info("CONFIG_SYNC: publishing who is a member, which the adopted config had not heard of",
+				"sender", senderID, "nodes", reassertMembers, "adopted_version", incomingStamp.version)
+		}
+		if reassertOwnID || reassertOwnCert || reassertOwnWitness || reassertOwnMaintenance || len(reassertMembers) > 0 {
 			s.markConfigDirty()
 		}
 
@@ -6424,12 +6153,14 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		s.memberList.UpdateConfig(installed)
 		for _, id := range superseded {
 			s.memberList.ForgetMember(id)
+			s.forgetPeer(id)
 		}
 
 		s.logger.Debug("CONFIG_SYNC: Loading initial members")
 		if err := s.loadInitialMembers(installed); err != nil {
 			s.logger.Error("CONFIG_SYNC: Failed to load members after sync", "error", err)
 		}
+		s.clearMembersIfLeft()
 
 		// Seed the assignment map on the node that learns the mode changed, not
 		// only on the node that handled the request. Whoever ends up
@@ -6542,11 +6273,11 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					continue
 				}
 
-				// Read before the decision runs rather than inside it, so the
-				// locked region reaches for as little as possible. Unsynchronised
-				// either way -- config contents are guarded by nothing, which is
-				// its own ticket -- so hoisting it changes no behaviour.
-				nodeCfg := statesCfg.Nodes[id]
+				// Read before the decision runs rather than inside it, because the
+				// server lock is not taken under a member's. The command that
+				// changes this node's flag can come in between, so it is read again
+				// afterwards, and the decision is made again if it changed.
+				known, inMaintenance := s.maintenanceFlag(id)
 
 				// UpdateClaim rather than the member lock taken by hand. The
 				// decision has to see the current status to judge the incoming
@@ -6568,7 +6299,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					m.RecentlyReportedActive(time.Now(), time.Duration(statesCfg.Pulse.FailOverLimit)*time.Millisecond) {
 					continue
 				}
-				m.UpdateClaim(func(current membership.Claim) (membership.Claim, bool) {
+				decide := func(current membership.Claim) (membership.Claim, bool) {
 					// Peers must not override the local node's maintenance state;
 					// only the local daemon controls its own maintenance flag.
 					if id == syncLocalID {
@@ -6599,8 +6330,8 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 								"peer_claims", membership.StatusToString(st), "epoch", incomingEpoch)
 							return current, false
 						}
-						if nodeCfg != nil {
-							if nodeCfg.Maintenance {
+						if known {
+							if inMaintenance {
 								// Config says we're in maintenance — enforce it.
 								if current.Status != membership.StatusMaintenance {
 									current.Status = membership.StatusMaintenance
@@ -6634,7 +6365,16 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					}
 					s.logger.Debug("CONFIG_SYNC: Updated member status", "node_id", id, "old_status", membership.StatusToString(oldStatus), "new_status", membership.StatusToString(st))
 					return current, true
-				})
+				}
+				m.UpdateClaim(decide)
+				if id == syncLocalID {
+					for before := inMaintenance; ; before = inMaintenance {
+						if known, inMaintenance = s.maintenanceFlag(id); inMaintenance == before {
+							break
+						}
+						m.UpdateClaim(decide)
+					}
+				}
 			}
 
 			// Check if LOCAL node transitioned to Active - if so, bring up VIPs
@@ -6928,15 +6668,15 @@ func (s *Server) SetMaintenance(ctx context.Context, req *rpc.SetMaintenanceRequ
 
 	if targetID != localID {
 		// Remote target: forward the request directly to that node so it manages its own state
-		return s.setMaintenanceRemote(ctx, targetID, req.Enable)
+		return s.setMaintenanceRemote(ctx, targetID, req.Enable, req.Leaving)
 	}
 
 	// Local target
-	return s.setMaintenanceLocal(ctx, localID, req.Enable)
+	return s.setMaintenanceLocal(ctx, localID, req.Enable, req.Leaving)
 }
 
 // setMaintenanceRemote forwards a maintenance request to a remote node via the Server service.
-func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enable bool) (*rpc.SetMaintenanceResponse, error) {
+func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enable, leaving bool) (*rpc.SetMaintenanceResponse, error) {
 	// Quorum guard: refuse if this would leave no available nodes
 	if enable {
 		availableAfter := 0
@@ -6984,8 +6724,9 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 
 	// Forward with NodeId = targetID so the remote resolves it as its own local node
 	resp, err := remoteClient.Server().SetMaintenance(fwdCtx, &rpc.SetMaintenanceRequest{
-		Enable: enable,
-		NodeId: targetID,
+		Enable:  enable,
+		NodeId:  targetID,
+		Leaving: leaving,
 	})
 	if err != nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: "remote SetMaintenance failed: " + err.Error()}, nil
@@ -7059,6 +6800,14 @@ func (s *Server) sendConfigTo(peer *client.Client) error {
 	return nil
 }
 
+// maintenanceFlag returns whether the config has the node, and whether in maintenance.
+func (s *Server) maintenanceFlag(id string) (known, inMaintenance bool) {
+	s.RLock()
+	defer s.RUnlock()
+	node := s.config.Nodes[id]
+	return node != nil, node != nil && node.Maintenance
+}
+
 // publishOwnMaintenance records whether this node is in maintenance and sends that to
 // the cluster as a new config version. The flag is node-owned but is part of the config
 // every node holds and fingerprints, so saving it only here leaves the others
@@ -7070,7 +6819,9 @@ func (s *Server) sendConfigTo(peer *client.Client) error {
 //
 // Returns what to add to the answer: a flag that could not be saved is still in force and
 // still published, but a restart would bring the old one back.
-func (s *Server) publishOwnMaintenance(localID string, enable bool) (warning string) {
+//
+// Not published for a node that is about to be removed: see SetMaintenanceRequest.leaving.
+func (s *Server) publishOwnMaintenance(localID string, enable, leaving bool) (warning string) {
 	s.Lock()
 	defer s.Unlock()
 	node := s.config.Nodes[localID]
@@ -7082,7 +6833,9 @@ func (s *Server) publishOwnMaintenance(localID string, enable bool) (warning str
 		s.logger.Warn("Maintenance: failed to persist the maintenance flag", "maintenance", enable, "error", err)
 		warning = fmt.Sprintf("; WARNING: this was not saved on the node and a restart may undo it: %v", err)
 	}
-	s.markConfigDirty()
+	if !leaving {
+		s.markConfigDirty()
+	}
 	return warning
 }
 
@@ -7091,7 +6844,7 @@ func (s *Server) publishOwnMaintenance(localID string, enable bool) (warning str
 // The flag changes before the status does, in both directions. ConfigSync settles this
 // node's status by the flag, so a sync landing between the two then agrees with the
 // change instead of undoing it.
-func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable bool) (*rpc.SetMaintenanceResponse, error) {
+func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable, leaving bool) (*rpc.SetMaintenanceResponse, error) {
 	// See AddIPToGroup for the gate (#123).
 	if err := s.awaitConfigCurrent(ctx); err != nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
@@ -7106,7 +6859,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 		currentStatus := member.GetStatus()
 
 		if currentStatus == membership.StatusMaintenance {
-			warning := s.publishOwnMaintenance(localID, true)
+			warning := s.publishOwnMaintenance(localID, true, leaving)
 			return &rpc.SetMaintenanceResponse{Success: true, Message: "node is already in maintenance mode" + warning}, nil
 		}
 
@@ -7145,7 +6898,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 			}
 		}
 
-		warning := s.publishOwnMaintenance(localID, true)
+		warning := s.publishOwnMaintenance(localID, true, leaving)
 		if err := member.EnterMaintenance(); err != nil {
 			return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
 		}
@@ -7162,7 +6915,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 	}
 
 	// Exit maintenance
-	warning := s.publishOwnMaintenance(localID, false)
+	warning := s.publishOwnMaintenance(localID, false, false)
 	if err := member.ExitMaintenance(); err != nil {
 		return &rpc.SetMaintenanceResponse{Success: false, Message: err.Error()}, nil
 	}
@@ -7492,26 +7245,8 @@ func (s *Server) ResyncNetwork(ctx context.Context, req *rpc.ResyncNetworkReques
 					}
 
 					if passed {
-						// Apply removal locally
-						_ = s.memberList.RemoveMember(id)
-						delete(s.config.Nodes, id)
-						_ = s.config.Save()
-
-						// Broadcast updated config to peers (best-effort)
-						configBytes, err := json.Marshal(s.config)
-						if err == nil {
-							for peerID, node := range s.config.Nodes {
-								if peerID == localID {
-									continue
-								}
-								remoteClient, err := s.getPeerClient(peerID, node)
-								if err != nil {
-									continue
-								}
-								ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-								_, _ = remoteClient.Server().ConfigSync(ctx, &rpc.ConfigSyncRequest{Config: configBytes})
-								cancel()
-							}
+						if _, err := s.commitNodeRemoval(id); err != nil {
+							s.logger.Warn("Resync: failed to remove node", "id", id, "error", err)
 						}
 					}
 				}
@@ -7581,6 +7316,9 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 		return nil, err
 	}
 	s.logger.Infof("RPC BringUpIP on iface %s for %d IP(s)", req.Iface, len(req.Ips))
+	if s.dropping.Load() {
+		return &rpc.UpIpResponse{Success: false, Message: errLeaving.Error()}, nil
+	}
 
 	// Ensure interface exists
 	exists, _ := network.InterfaceExist(req.Iface)
@@ -7658,6 +7396,9 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 		func(iface, ip string) error {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if s.dropping.Load() {
+				return errLeaving
 			}
 			return network.BringIPup(iface, ip)
 		})
@@ -7874,11 +7615,16 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	// Serialize with CreateCluster to prevent a TOCTOU race where both pass
 	// ClusterCheck() concurrently (both see 0 nodes) and both activate as
 	// "first node", producing dual-active in active-passive mode.
+	//
+	// One that is just leaving is waited for first: it still has the address that this node is
+	// about to bind. Not with clusterInitMu held, which a join that it is answering can wait for.
+	s.reconfigureMu.Lock()
+	s.reconfigureMu.Unlock() //nolint:staticcheck // only waited for
 	s.clusterInitMu.Lock()
 	defer s.clusterInitMu.Unlock()
 
 	// Prevent joining if this node is already part of a cluster
-	if s.config != nil && s.config.ClusterCheck() {
+	if cfg := s.currentConfig(); cfg != nil && cfg.ClusterCheck() {
 		s.logger.Warn("InitiateJoin rejected: node is already part of a cluster",
 			"target_host", req.TargetHost)
 		return &rpc.InitiateJoinResponse{Success: false, Message: "node is already part of a cluster; leave first"}, nil
@@ -8059,7 +7805,11 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 		}
 
 		// Ensure our local server knows its own node ID before applying the synced config
+		s.Lock()
+		s.config.Lock()
 		s.config.Pulse.LocalNode = jResp.NodeId
+		s.config.Unlock()
+		s.Unlock()
 		s.logger.Info("INITIATE_JOIN: Set local node ID", "localNodeID", jResp.NodeId)
 
 		syncResp, syncErr := s.ConfigSync(context.Background(), &rpc.ConfigSyncRequest{Config: jResp.ClusterConfig})
@@ -8592,7 +8342,7 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 	// A hash that cannot be computed is left off entirely rather than sent empty,
 	// so the receiver treats it as unknown instead of comparing against "".
 	cfg := s.currentConfig()
-	if hash, err := sharedConfigHash(cfg); err != nil {
+	if hash, err := s.configHash(); err != nil {
 		s.logger.Warn("CLUSTER_STATE: could not fingerprint the config; peers "+
 			"cannot detect divergence from this node until it succeeds", "error", err)
 	} else if hash != "" {
@@ -8727,6 +8477,10 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 func buildFullConfigPayload(cfg *config.Config, states map[string]membership.MemberStatus,
 	epoch int64, leaderID, senderID string, stamp configStamp) ([]byte, error) {
 
+	// Left with this node, since the caller looked. It has nothing to say to a cluster.
+	if len(cfg.Nodes) == 0 {
+		return nil, errNoNodes
+	}
 	configBytes, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -9343,6 +9097,12 @@ func (s *Server) currentConfig() *config.Config {
 // dropped. isPermanentRejection is prefix-anchored so the classification cannot be
 // changed by editing an error string.
 const permanentRejectionPrefix = "permanent: "
+
+// errLeaving is for an address given to a node that is letting go of its own.
+var errLeaving = errors.New("this node is leaving the cluster")
+
+// errNoNodes is for the config of a node that is in no cluster.
+var errNoNodes = errors.New("the config names no node of a cluster")
 
 func isPermanentRejection(message string) bool {
 	return strings.HasPrefix(message, permanentRejectionPrefix)

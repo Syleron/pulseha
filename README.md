@@ -219,7 +219,14 @@ pulsectl node maintenance --disable --node-id <NEW NODE ID>
 ```
 
 To remove the local node from its cluster: `pulsectl cluster leave`. To remove another node:
-`pulsectl node remove --node-id <ID>`.
+`pulsectl node remove --node-id <ID>`. A node that is running is put into maintenance first, so
+that it releases its floating IPs, and then leaves by itself. More than half of the nodes that stay
+must be reachable.
+
+A node that is down, or cut off, is removed as it is. When it next reaches a node of the cluster it is
+told, releases its floating IPs and leaves by itself. A node whose daemon is stuck, so that it takes
+connections and does not answer, may still have its floating IPs up. Removing it is refused until
+you stop PulseHA there. `--force` removes it anyway.
 
 A node that was reset can still have floating IPs up on its interfaces. Removing it is refused
 until they are taken down on that machine, because the remaining nodes would bring the same

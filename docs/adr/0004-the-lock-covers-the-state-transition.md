@@ -60,7 +60,8 @@ the same function empties underneath it.
   nodes at once. Held across the bring-up, it kept the coordinator from answering health
   checks, which look the caller up in the list; past `fo_limit` a second node took over and
   brought the same addresses up again. A command that must not run in the middle of it waits
-  for it by name, `AwaitPlacement`, and not on the lock. Removing a member does not follow it yet (#129).
+  for it by name, `AwaitPlacement`, and not on the lock. Removing a member places
+  nothing at all (ADR-0009).
 - **`MakeActive` does two things**, and the split is along this line: a
   claim change, then a bring-up. Callers that want only the claim — a mode switch that
   deliberately defers the address work until the server lock drops — need the first half

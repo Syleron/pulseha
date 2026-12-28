@@ -291,8 +291,10 @@ a `required` cluster:
 This node's certificate is not the one the cluster knows it by, and the cluster requires TLS
 ```
 
-**The way out is a local reset and then a re-join** — a re-join alone is not enough, and this was
-measured rather than guessed. `pulsectl cluster leave` on the affected node fails with
+**The way out is to leave and join again**, on the affected node's console. Since #303
+`pulsectl cluster leave` works there: no node accepts it any more, so it leaves without them, and
+`cluster join` with a full token then goes through. On a build from before that, it takes a local
+reset, as below. This was measured rather than guessed: `cluster leave` fails with
 `PermissionDenied … is not in the cluster trust set`, because leaving coordinates the removal with
 the peers that are refusing it; and `cluster join` then refuses with `node is already part of a
 cluster; leave first`. So, on the affected node's console:
