@@ -2067,6 +2067,20 @@ func (s *Server) restoreMemberStates(originalStates map[string]membership.Member
 	}
 }
 
+// giveBack undoes a promotion that failed after the previous Active was demoted.
+func (s *Server) giveBack(prevActiveID, targetNodeID string, originalStates map[string]membership.MemberStatus) {
+	if prevActiveID != "" && prevActiveID != targetNodeID {
+		if mm := s.memberList.GetMemberByID(prevActiveID); mm != nil {
+			if mm.IsLocal() {
+				s.noteOwnRole()
+			}
+			_ = mm.MakeActive(nil)
+		}
+	}
+	s.restoreMemberStates(originalStates)
+	_ = s.broadcastNextEpoch(originalStates)
+}
+
 // performPromotionAsync executes the promotion operation asynchronously
 // This prevents frontend timeouts on long-running IP failover operations
 func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceDemote bool) {
@@ -2224,7 +2238,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				s.logger.Warn("PROMOTE_ASYNC: Aborting promotion - the incumbent is up, and the Witness cannot rule it out as serving",
 					"unconfirmed_node", id, "target", targetNodeID, "witness", witness)
 				s.restoreMemberStates(originalStates)
-				_ = s.broadcastNextEpoch(originalStates)
+				_ = s.broadcastObservedNextEpoch(originalStates)
 				return
 			}
 
@@ -2310,7 +2324,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 					"reachable_nodes", reachableCount,
 					"error", err)
 				s.restoreMemberStates(originalStates)
-				_ = s.broadcastNextEpoch(originalStates)
+				_ = s.broadcastObservedNextEpoch(originalStates)
 				return
 			}
 
@@ -2351,12 +2365,8 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			if prevActiveID != "" && prevActiveID != targetNodeID {
 				s.logger.Info("PROMOTE_ASYNC: Attempting rollback of failed promotion")
 				_, _ = s.MakePassive(context.Background(), &rpc.MakePassiveRequest{NodeId: targetNodeID})
-				if mm := s.memberList.GetMemberByID(prevActiveID); mm != nil {
-					_ = mm.MakeActive(nil)
-				}
 			}
-			s.restoreMemberStates(originalStates)
-			_ = s.broadcastNextEpoch(originalStates)
+			s.giveBack(prevActiveID, targetNodeID, originalStates)
 			return
 		}
 		s.logger.Info("PROMOTE_ASYNC: Successfully promoted local node to Active", "node_id", targetNodeID)
@@ -2365,21 +2375,21 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 		node := s.config.Nodes[targetNodeID]
 		if node == nil {
 			s.logger.Error("PROMOTE_ASYNC: Node configuration not found", "node_id", targetNodeID)
-			_ = s.broadcastNextEpoch(originalStates)
+			s.giveBack(prevActiveID, targetNodeID, originalStates)
 			return
 		}
 
 		remoteClient, err := client.New()
 		if err != nil {
 			s.logger.Error("PROMOTE_ASYNC: Failed to create client", "error", err)
-			_ = s.broadcastNextEpoch(originalStates)
+			s.giveBack(prevActiveID, targetNodeID, originalStates)
 			return
 		}
 		defer remoteClient.Close()
 
 		if err := s.dialPeer(remoteClient, node.IP, node.Port); err != nil {
 			s.logger.Error("PROMOTE_ASYNC: Failed to connect to target node", "error", err)
-			_ = s.broadcastNextEpoch(originalStates)
+			s.giveBack(prevActiveID, targetNodeID, originalStates)
 			return
 		}
 
@@ -2400,12 +2410,8 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			// Attempt rollback
 			if prevActiveID != "" && prevActiveID != targetNodeID {
 				s.logger.Info("PROMOTE_ASYNC: Attempting rollback after remote failure")
-				if mm := s.memberList.GetMemberByID(prevActiveID); mm != nil {
-					_ = mm.MakeActive(nil)
-				}
 			}
-			s.restoreMemberStates(originalStates)
-			_ = s.broadcastNextEpoch(originalStates)
+			s.giveBack(prevActiveID, targetNodeID, originalStates)
 			return
 		}
 
@@ -3237,6 +3243,9 @@ func (s *Server) SetMode(ctx context.Context, req *rpc.SetModeRequest) (*rpc.Set
 		} else {
 			s.logger.Info("Consolidating floating IPs onto a single active node",
 				"hostname", activeNode.Hostname, "node_id", activeNode.ID)
+
+			// This node may be one of them, or the one that becomes Active.
+			s.noteOwnRole()
 
 			// Demote every other node and release the IPs it holds. A Witness holds
 			// none and has no status to demote from.
@@ -5559,6 +5568,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		incomingEpoch        int64
 		incomingLeaderID     string
 		observed             bool // see BroadcastObservedStates
+		decided              bool // neither for an older build, which does not say
 		senderID             string
 		senderActiveIPs      []string
 		incomingStamp        configStamp
@@ -5584,7 +5594,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			ConfigOrigin    string            `json:"config_origin"`
 			ConfigHash      string            `json:"config_hash"`
 			RepairFor       string            `json:"repair_for"`
-			Observed        bool              `json:"observed"`
+			Observed        *bool             `json:"observed"`
 
 			Removed []config.RemovedNode `json:"removed_nodes"`
 		}
@@ -5600,7 +5610,8 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 				incomingEpoch = *e.Epoch
 			}
 			incomingLeaderID = e.LeaderID
-			observed = e.Observed
+			observed = e.Observed != nil && *e.Observed
+			decided = e.Observed != nil && !*e.Observed
 			senderID = e.SenderID
 			senderActiveIPs = e.SenderActiveIPs
 			incomingConfigHash = e.ConfigHash
@@ -5668,6 +5679,10 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 	// Read under the lock: this runs before the branch below takes it, so a bare
 	// read races the config broadcaster and any concurrent sync.
 	preSyncEpoch := s.GetClusterEpoch()
+	overSeen := decided && incomingEpoch == preSyncEpoch && s.decidesOverSeen(incomingEpoch)
+	if observed && incomingEpoch > preSyncEpoch {
+		s.noteSeenEpoch(incomingEpoch)
+	}
 
 	if isFullConfig {
 		// Before the version is looked at, because the answer to a version is an
@@ -6227,7 +6242,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			s.logger.Debug("CONFIG_SYNC: Will apply states (incoming epoch is higher)")
 		} else if incomingEpoch == currentEpoch {
 			// Only accept if leader matches (or no leader set yet)
-			if currentLeader == "" || incomingLeaderID == currentLeader {
+			if currentLeader == "" || incomingLeaderID == currentLeader || overSeen {
 				applyStates = true
 				s.logger.Debug("CONFIG_SYNC: Will apply states (same epoch, matching leader)")
 			} else {
@@ -6266,14 +6281,18 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			// heartbeat, which has no authority over what this node knows about itself.
 			// Compared against the epoch held on entry, not currentEpoch: by this
 			// point a higher incoming epoch has already been adopted above.
-			decisive := incomingEpoch > preSyncEpoch
+			decisive := incomingEpoch > preSyncEpoch || overSeen
+			if decided {
+				s.noteSeenEpoch(0)
+			}
 			// Peers broadcast what their health checks observe at epoch+1, so the
 			// demoted node's "nobody is Active" arrives as a decisive epoch while
 			// this node is still acquiring. Applying it strips the addresses
 			// mid-bring-up and fails the handoff (#266). Only this node's own final
 			// broadcast, or the end of the handoff window, settles its role.
 			receivingHandoff := s.receivingHandoff(syncLocalID)
-			roleIsNew := observed && statesCfg.Pulse.Mode == "active-passive" && s.ownRoleIsNewerThan(s.demotionTimeout())
+			mayRefuse := observed && statesCfg.Pulse.Mode == "active-passive"
+			roleStaysNewFor := s.demotionTimeout()
 
 			for id, st := range incomingMemberStates {
 				m := s.memberList.GetMemberByID(id)
@@ -6360,13 +6379,15 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 							}
 						}
 						if st != current.Status {
-							if roleIsNew {
+							// Asked here and not before: a demotion can come in until the
+							// member's lock is held.
+							if mayRefuse && s.ownRoleIsNewerThan(roleStaysNewFor) {
 								s.logger.Info("CONFIG_SYNC: Ignoring what a peer last saw this node as; its role has just changed",
 									"local", membership.StatusToString(current.Status),
 									"peer_claims", membership.StatusToString(st), "epoch", incomingEpoch)
 								return current, false
 							}
-							if !observed {
+							if decided {
 								s.noteOwnRole()
 							}
 						}
@@ -8340,6 +8361,9 @@ func (s *Server) broadcastStates(memberStates map[string]membership.MemberStatus
 	s.Lock()
 	if epoch > s.clusterEpoch {
 		s.clusterEpoch = epoch
+		if observed {
+			s.noteSeenEpoch(epoch)
+		}
 	}
 	s.leaderID = leaderID
 	s.publishConvergenceLocked()
@@ -8362,9 +8386,7 @@ func (s *Server) broadcastStates(memberStates map[string]membership.MemberStatus
 	if leases != nil {
 		payload["leases"] = leases
 	}
-	if observed {
-		payload["observed"] = true
-	}
+	payload["observed"] = observed
 
 	// The envelope is what makes divergence detectable in seconds rather than
 	// never: it flows continuously, where a full config only follows a mutation.
@@ -8503,8 +8525,17 @@ func (s *Server) broadcastStates(memberStates map[string]membership.MemberStatus
 // it. The receiver's tiebreak needs the latter (see configStamp). A peer running a
 // binary that omits the key falls back to sender_id, which is correct for a direct
 // mutation broadcast and no worse than the previous behaviour otherwise.
+//
+// The states are what this node has seen, sent along with the config. For a change
+// that decides them as well, see buildConfigPayload.
 func buildFullConfigPayload(cfg *config.Config, states map[string]membership.MemberStatus,
 	epoch int64, leaderID, senderID string, stamp configStamp) ([]byte, error) {
+	return buildConfigPayload(cfg, states, epoch, leaderID, senderID, stamp, true)
+}
+
+// buildConfigPayload is buildFullConfigPayload for states that may be a decision.
+func buildConfigPayload(cfg *config.Config, states map[string]membership.MemberStatus,
+	epoch int64, leaderID, senderID string, stamp configStamp, observed bool) ([]byte, error) {
 
 	// Left with this node, since the caller looked. It has nothing to say to a cluster.
 	if len(cfg.Nodes) == 0 {
@@ -8526,6 +8557,7 @@ func buildFullConfigPayload(cfg *config.Config, states map[string]membership.Mem
 	payload["member_states"] = ms
 	payload["epoch"] = epoch
 	payload["leader_id"] = leaderID
+	payload["observed"] = observed
 	if senderID != "" && !stamp.isEmpty() {
 		payload["sender_id"] = senderID
 		payload["config_version"] = stamp.version
@@ -9345,8 +9377,8 @@ func (s *Server) broadcastConfigAndStates(states map[string]membership.MemberSta
 
 	s.Lock()
 	localID, _ := s.config.GetLocalNodeUUID()
-	payloadBytes, buildErr := buildFullConfigPayload(
-		s.config, states, epoch, leaderID, localID, s.loadConfigStamp())
+	payloadBytes, buildErr := buildConfigPayload(
+		s.config, states, epoch, leaderID, localID, s.loadConfigStamp(), false)
 	peers := make(map[string]*config.Node, len(s.config.Nodes))
 	for id, node := range s.config.Nodes {
 		if id != localID {

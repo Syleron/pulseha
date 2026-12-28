@@ -13,17 +13,24 @@ them, and it took the group back from the node it had been handed to (TEST-PLAN 
 
 ## The rule
 
-**A broadcast says whether its roles were seen or decided**: `"observed": true` in the payload means seen.
+**A broadcast says whether its roles were seen or decided**: `"observed"` in the payload is `true` or
+`false`. Without it, the sender is an older build.
 
 - **A node that has just taken a role does not change it for what a peer saw.** "Just" is as long as a
   demotion may take (`DemotionTimeoutFor`: 10s, and 0.1s for each address).
-- **A decision is always taken**, as before. A handoff that fails gives the group back that way.
-- **After that time, or on a daemon that has only started, what a peer saw is taken too.** A node that
-  missed a decision still has to learn of it, and this is how.
+- **A decision at a new epoch is taken**, as before. A handoff that is refused gives the group back
+  that way.
+- **At the same epoch, a decision beats what was seen.** Two nodes that broadcast at the same moment
+  pick the same next epoch.
+- **After that time, or on a daemon that has only started, what a peer saw at a new epoch is taken too.**
+  A node that missed a decision can still learn of it. A heartbeat repeats an epoch and changes no one's
+  own role, before this rule or after it.
 
-Only the end of a promotion, its rollback, and the consolidation of several Actives are decisions. A
-health check, a join, a removal, maintenance and a daemon that stops send what they have seen: the
-change they announce is about one member, and that member knows it already.
+Only the end of a promotion, its rollback, a mode switch, the consolidation of several Actives, and
+placement in active-active are decisions. A health check, a join, a removal, maintenance, an election
+that is called off, a daemon that stops, and every other config push send what they have seen: the change
+they announce is about one member, and that member knows it already. `TestOnlyTheseDecideRoles` holds
+the list.
 
 **The Coordinator asks before it consolidates.** Its record can be as old as anyone's. It asks every node
 it has as Active, and leaves out those that answer Passive or in maintenance. One that does not answer
@@ -32,7 +39,13 @@ may be serving, and still counts.
 ## Details that are easy to undo
 
 - **The time is noted before the role changes**, not after. A broadcast can arrive in between.
-- **It is kept apart from the member's lock.** The check runs while that lock is held.
+- **The age is asked under the member's lock, not before.** A demotion can come in until then. So the
+  time has a lock of its own, which is always taken last.
+- **A refused view still raises the epoch.** This node's next broadcast would otherwise be a repeat to
+  everybody else. That is why it has to remember that the epoch was only seen: without that a rollback
+  at the same epoch was lost, and nobody was Active for 30s.
+- **What is broadcast after a consolidation has the roles the nodes answered with.** It is a decision, and
+  the record would have made a node that denied it Active again.
 - **Active-passive only.** In active-active the Coordinator's view settles who is Active, and several are.
 - **Silence is not a denial.** A node that is stuck can have all its addresses up.
 
@@ -50,9 +63,17 @@ may be serving, and still counts.
 
 ## Consequences
 
+- **Two nodes that are elected at the same moment both keep the role** until the Coordinator consolidates,
+  which a daemon does not do in its first ten health checks. Before, the first health check broadcast
+  settled it. It takes two elections that both pass, which the vote prevents.
+- **Of two recorded Actives that both say they are not, none is picked.** They are recorded as what they
+  say (TEST-PLAN #132), and an election follows.
+- **A handoff that fails while the addresses are brought up does not give the group back.** It did not
+  before either.
 - **A node that takes a role by mistake keeps it for up to that time** when only broadcasts of what was
   seen speak against it. A decision still changes it at once.
-- **Mixed versions.** An older node sends no mark, so what it saw is taken for a decision, as before, and
-  it takes everything it is sent for one. A handoff is only safe from this once every node is upgraded.
+- **Mixed versions.** What an older node sends is taken as before, whichever of the two it is, but the
+  role that comes from it does not count as just taken, so the next broadcast can put it right. An older
+  node takes everything it is sent for a decision. A handoff is only safe from this once every node is upgraded.
 - **It does not shorten the time addresses are on two nodes after a network cut heals.** That is the time
   the Coordinator takes to see the others again (TEST-PLAN #133).

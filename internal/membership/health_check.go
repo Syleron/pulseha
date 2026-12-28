@@ -1380,9 +1380,10 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 			len(actives), len(denies))
 		return false
 	}
-	actives = slices.DeleteFunc(actives, func(m *Member) bool { return denies[m.ID] })
+	denied := func(id string) bool { _, ok := denies[id]; return ok }
+	actives = slices.DeleteFunc(actives, func(m *Member) bool { return denied(m.ID) })
 	eligible := maps.Clone(members)
-	maps.DeleteFunc(eligible, func(id string, _ *Member) bool { return denies[id] })
+	maps.DeleteFunc(eligible, func(id string, _ *Member) bool { return denied(id) })
 
 	target := ConsolidationTarget(eligible, h.server.GetLeaderID())
 	if target == nil {
@@ -1467,6 +1468,8 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 		states[id] = member.Status
 		member.mu.Unlock()
 	}
+	// This is a decision. A node that was left out would be made Active by what is on record here.
+	maps.Copy(states, denies)
 	_ = h.server.BroadcastClusterState(states, h.server.GetClusterEpoch()+1, target.ID, nil)
 	putMemberStatusMap(states)
 
@@ -1474,9 +1477,9 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 }
 
 // activesThatDenyIt asks the members that are recorded as Active, all at once, and returns the
-// ids of those that answer that they are Passive or in maintenance. One that does not answer, or
+// role of those that answer that they are Passive or in maintenance. One that does not answer, or
 // does not say, may well be serving and is not among them.
-func (h *HealthChecker) activesThatDenyIt(actives []*Member) map[string]bool {
+func (h *HealthChecker) activesThatDenyIt(actives []*Member) map[string]MemberStatus {
 	probes := make(chan memberProbe, len(actives))
 	asked := 0
 	for _, member := range actives {
@@ -1486,10 +1489,10 @@ func (h *HealthChecker) activesThatDenyIt(actives []*Member) map[string]bool {
 		asked++
 		go func(member *Member) { probes <- h.probeMember(member, true, false) }(member)
 	}
-	denies := make(map[string]bool)
+	denies := make(map[string]MemberStatus)
 	for range asked {
 		if probe := <-probes; probe.role == StatusPassive || probe.role == StatusMaintenance {
-			denies[probe.member.ID] = true
+			denies[probe.member.ID] = probe.role
 		}
 	}
 	return denies
