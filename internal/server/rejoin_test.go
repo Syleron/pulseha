@@ -63,14 +63,21 @@ func TestRejoinedNodeCanWinAnElectionWithoutARestart(t *testing.T) {
 
 	rejoined := peers[2]
 	rejoinAs(t, rejoined, "0")
+	// Under the locks: a vote of the round before can still be on its way to a peer.
 	for _, s := range peers[:2] {
+		s.Lock()
+		s.config.Lock()
 		s.config.Nodes["0"] = s.config.Nodes["c"]
 		delete(s.config.Nodes, "c")
+		s.config.Unlock()
+		s.Unlock()
 		renameMember(t, s, "c", "0")
 	}
 	// The join broadcasts the next epoch, which every member adopts.
 	for _, s := range peers {
+		s.Lock()
 		s.clusterEpoch = 5
+		s.Unlock()
 	}
 
 	session, err := runNodeRound(t, rejoined, "0")

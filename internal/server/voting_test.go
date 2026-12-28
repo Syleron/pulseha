@@ -45,11 +45,16 @@ func newVotingServer(t *testing.T, local string) *Server {
 
 func serveVoter(t *testing.T, impl rpc.ServerServer) string {
 	t.Helper()
+	return serveVoterWith(t, impl)
+}
+
+func serveVoterWith(t *testing.T, impl rpc.ServerServer, options ...grpc.ServerOption) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := grpc.NewServer()
+	g := grpc.NewServer(options...)
 	rpc.RegisterServerServer(g, impl)
 	go g.Serve(ln)
 	t.Cleanup(g.Stop)

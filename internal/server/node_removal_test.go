@@ -746,10 +746,24 @@ func TestLeavingByACallFromAnotherNodeEnds(t *testing.T) {
 	limit := leaveServingLimit
 	leaveServingLimit = 100 * time.Millisecond
 	t.Cleanup(func() { leaveServingLimit = limit })
+	for _, caller := range []string{"waits", "goes away"} {
+		t.Run("the caller "+caller, func(t *testing.T) { leaveByCall(t, caller) })
+	}
+}
+
+func leaveByCall(t *testing.T, caller string) {
 	s := newRemovalServer(t)
 	delete(s.config.Nodes, "b")
 	delete(s.config.Nodes, "c")
-	_, _ = rpc.NewCLIClient(clusterCaller(t, s)).Leave(t.Context(), &rpc.LeaveRequest{})
+	conn := clusterCaller(t, s)
+	switch caller {
+	case "waits":
+		_, _ = rpc.NewCLIClient(conn).Leave(t.Context(), &rpc.LeaveRequest{})
+	case "goes away":
+		// Before the limit, which is when the listener has only the call left to wait for.
+		s.releaseIP = func(string, string) error { conn.Close(); return nil }
+		_, _ = rpc.NewCLIClient(conn).Leave(t.Context(), &rpc.LeaveRequest{})
+	}
 	free := make(chan struct{})
 	go func() { s.reconfigureMu.Lock(); s.reconfigureMu.Unlock(); close(free) }() //nolint:staticcheck // only waited for
 	doneWithin(t, 5*time.Second, "the leave", free)

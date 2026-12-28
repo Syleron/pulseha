@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/syleron/pulseha/internal/quorum"
 	"github.com/syleron/pulseha/rpc"
 	"google.golang.org/grpc/codes"
@@ -25,7 +27,8 @@ func nodeProposal(s *Server, subject string, n uint64) *rpc.RequestVoteRequest {
 }
 func linkVoters(t *testing.T, peers ...*Server) {
 	for _, peer := range peers {
-		addr := serveVoter(t, peer)
+		// A vote that comes in late is still written to the test's directory, removed after this.
+		addr := serveVoterWith(t, peer, grpc.WaitForHandlers(true))
 		for _, s := range peers {
 			setVoterAddress(t, s, peer.config.Pulse.LocalNode, addr)
 		}

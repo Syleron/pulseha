@@ -663,7 +663,9 @@ func (s *Server) stopServing(srv *grpc.Server, limit time.Duration) {
 	case <-time.After(limit):
 	}
 	s.logger.Warn("Calls from other nodes did not finish; cutting them off", "after", limit)
-	srv.Stop()
+	// Not waited for: GracefulStop keeps the server's lock while it waits for a call whose
+	// caller has gone, and Stop needs that lock.
+	go srv.Stop()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
