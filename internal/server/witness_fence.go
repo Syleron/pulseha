@@ -222,7 +222,7 @@ func (s *Server) witnessWatch(ctx context.Context, localID, mode string) {
 			"contenders", against[0].GetContenders(), "addresses", len(addrs))
 		var err error
 		if mode == "active-active" {
-			err = s.releaseForRuling(ctx, localID, addrs)
+			err = s.releaseOwn(ctx, localID, addrs)
 		} else {
 			err = s.demoteForRuling(ctx, localID)
 		}
@@ -408,12 +408,12 @@ func (s *Server) WitnessHeldBack() map[string]bool {
 	return held
 }
 
-// releaseForRuling gives back exactly the addresses a Ruling took from this
-// node, and keeps serving the rest: in active-active the node ruled against
-// took the other's groups during the partition, and the Ruling returns those,
-// not what it held before. Brought down while still claimed, as MakePassive
+// releaseOwn gives back exactly the addresses named, which a Ruling took from this node
+// or another member serves now (away.go), and keeps serving the rest: in active-active
+// the node ruled against took the other's groups during the partition, and the Ruling
+// returns those, not what it held before. Brought down while still claimed, as MakePassive
 // does, then dropped from the claim, then verified against the interfaces.
-func (s *Server) releaseForRuling(ctx context.Context, localID string, addrs []string) error {
+func (s *Server) releaseOwn(ctx context.Context, localID string, addrs []string) error {
 	if s.releaseSelf != nil {
 		return s.releaseSelf(ctx, addrs)
 	}

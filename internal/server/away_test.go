@@ -1,0 +1,539 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/syleron/pulseha/internal/membership"
+	"github.com/syleron/pulseha/packages/config"
+	"github.com/syleron/pulseha/rpc"
+)
+
+const (
+	awayNo     = rpc.AwayEnum_AWAY_NO
+	awayCutOff = rpc.AwayEnum_AWAY_CUT_OFF
+	awayPaused = rpc.AwayEnum_AWAY_PAUSED
+)
+
+// newAwayCluster serves an active-active cluster of the given members over gRPC, each
+// holding what claims says. release records instead of touching an interface.
+func newAwayCluster(t *testing.T, claims map[string][]string) map[string]*Server {
+	t.Helper()
+	servers, addresses := map[string]*Server{}, map[string]string{}
+	for id := range claims {
+		s := newVotingServer(t, id)
+		for other := range s.config.Nodes {
+			if _, in := claims[other]; !in {
+				delete(s.config.Nodes, other)
+				s.memberList.ForgetMember(other)
+			}
+		}
+		s.config.Pulse.Mode = "active-active"
+		s.config.Pulse.FailOverLimit = 5000
+		s.memberList.UpdateConfig(s.config)
+		for other := range claims {
+			s.memberList.GetMemberByID(other).SetStatus(membership.StatusActive)
+		}
+		s.memberList.GetMemberByID(id).SetClaim(membership.Claim{Status: membership.StatusActive, ActiveIPs: claims[id]})
+		s.releaseSelf = func(_ context.Context, ips []string) error {
+			s.recordVerifiedIPs(id, ips, false)
+			return nil
+		}
+		servers[id], addresses[id] = s, serveVoter(t, s)
+	}
+	for _, s := range servers {
+		for id, addr := range addresses {
+			setVoterAddress(t, s, id, addr)
+		}
+	}
+	return servers
+}
+
+// makeAway puts s in the state it is in when it comes back.
+func makeAway(s *Server, away rpc.AwayEnum) {
+	g := &s.away
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.paused, g.cutOff = away == awayPaused, away == awayCutOff
+}
+
+func heldBy(s *Server, id string) []string {
+	ips := s.memberList.GetMemberByID(id).GetActiveIPs()
+	slices.Sort(ips)
+	return ips
+}
+
+func TestANodeThatWasAwayGivesUpWhatOthersServeNow(t *testing.T) {
+	const x, y, z = "10.0.0.1/24", "10.0.0.2/24", "10.0.0.3/24"
+	for name, away := range map[string]rpc.AwayEnum{"paused": awayPaused, "cut off": awayCutOff} {
+		t.Run(name, func(t *testing.T) {
+			// a has the lowest id, so it is the Coordinator, and gives way all the same.
+			servers := newAwayCluster(t, map[string][]string{"a": {x, y, z}, "b": {x}, "c": {y}})
+			a := servers["a"]
+			makeAway(a, away)
+
+			a.settleIfAway(time.Now())
+
+			if got := heldBy(a, "a"); !slices.Equal(got, []string{z}) {
+				t.Errorf("a holds %v; want only %s, which nobody took over", got, z)
+			}
+			if got := a.away.now(time.Now()); got != awayNo {
+				t.Errorf("still %v after settling", got)
+			}
+			// What a knows of the others decides what it does next as Coordinator.
+			if b, c := heldBy(a, "b"), heldBy(a, "c"); !slices.Equal(b, []string{x}) || !slices.Equal(c, []string{y}) {
+				t.Errorf("a has b holding %v and c holding %v; want what they answered", b, c)
+			}
+		})
+	}
+}
+
+// The control for the test above: the same overlap on a node that was not away is for the
+// Coordinator, not for this node to act on.
+func TestANodeThatWasNotAwayReleasesNothing(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}, "c": nil})["a"]
+	for _, id := range []string{"b", "c"} {
+		a.memberList.GetMemberByID(id).SetLastResponse(time.Now())
+	}
+	a.settleIfAway(time.Now())
+	if got := heldBy(a, "a"); len(got) != 1 {
+		t.Errorf("a holds %v; want it untouched", got)
+	}
+}
+
+// With too few members answering, nothing says anybody took over: a node that let go would
+// leave the address nowhere.
+func TestANodeThatCannotAskAMajorityKeepsWhatItHas(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": nil, "c": nil})["a"]
+	reachB := a.config.Nodes["b"].Port
+	for _, id := range []string{"b", "c"} {
+		a.config.Nodes[id].Port = "1"
+	}
+	makeAway(a, awayPaused)
+
+	a.settleIfAway(time.Now())
+	if got := a.away.now(time.Now()); got != awayPaused {
+		t.Fatalf("settled as %v with nobody to ask", got)
+	}
+	if got := heldBy(a, "a"); len(got) != 1 {
+		t.Fatalf("a holds %v; want it untouched", got)
+	}
+
+	a.config.Nodes["b"].Port = reachB
+	a.settleIfAway(time.Now())
+	if got := a.away.now(time.Now()); got != awayPaused {
+		t.Errorf("asked again within %v", awayRetry)
+	}
+	a.settleIfAway(time.Now().Add(awayRetry))
+	if got := a.away.now(time.Now()); got != awayNo {
+		t.Errorf("still %v with a majority answering", got)
+	}
+}
+
+func TestAReleaseThatFailsIsTriedAgain(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}, "c": nil})["a"]
+	release := a.releaseSelf
+	a.releaseSelf = func(context.Context, []string) error { return errors.New("still up") }
+	makeAway(a, awayPaused)
+
+	a.settleIfAway(time.Now())
+	if got := a.away.now(time.Now()); got != awayPaused {
+		t.Fatalf("settled as %v although the address is still up", got)
+	}
+	a.releaseSelf = release
+	a.settleIfAway(time.Now().Add(awayRetry))
+	if got := heldBy(a, "a"); len(got) != 0 {
+		t.Errorf("a still holds %v", got)
+	}
+}
+
+// In a pair each side lost the other, so both are back at once and both ask. Whatever the
+// order, one of them keeps the address.
+func TestAPairThatLostEachOtherKeepsEveryAddressOnce(t *testing.T) {
+	const x = "10.0.0.1/24"
+	for _, tc := range []struct {
+		a, b rpc.AwayEnum
+		keep string
+	}{
+		{awayCutOff, awayCutOff, "a"},
+		{awayPaused, awayCutOff, "b"},
+		{awayCutOff, awayPaused, "a"},
+		{awayPaused, awayPaused, "a"},
+	} {
+		for _, order := range []string{"a first", "b first", "both at once"} {
+			t.Run(tc.a.String()+" "+tc.b.String()+" "+order, func(t *testing.T) {
+				servers := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}})
+				a, b := servers["a"], servers["b"]
+				makeAway(a, tc.a)
+				makeAway(b, tc.b)
+				switch order {
+				case "a first":
+					a.settleIfAway(time.Now())
+					b.settleIfAway(time.Now())
+				case "b first":
+					b.settleIfAway(time.Now())
+					a.settleIfAway(time.Now())
+				default:
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() { defer wg.Done(); a.settleIfAway(time.Now()) }()
+					go func() { defer wg.Done(); b.settleIfAway(time.Now()) }()
+					wg.Wait()
+				}
+				if on := map[string]int{"a": len(heldBy(a, "a")), "b": len(heldBy(b, "b"))}; on["a"]+on["b"] != 1 || on[tc.keep] != 1 {
+					t.Errorf("held %v; want it once, on %s", on, tc.keep)
+				}
+			})
+		}
+	}
+}
+
+func TestAtMostOneSideGivesWay(t *testing.T) {
+	all := []rpc.AwayEnum{awayNo, awayCutOff, awayPaused}
+	for _, a := range all {
+		for _, b := range all {
+			aGives := givesWay("a", a, &rpc.MemberClaim{NodeId: "b", Away: b}, false)
+			bGives := givesWay("b", b, &rpc.MemberClaim{NodeId: "a", Away: a}, false)
+			if aGives == bGives {
+				t.Errorf("a %v, b %v: a gives way %v, b gives way %v; want exactly one", a, b, aGives, bGives)
+			}
+		}
+		// The other may have settled already, so what it says does not matter here.
+		if givesWay("b", awayCutOff, &rpc.MemberClaim{NodeId: "a", Away: a}, true) {
+			t.Errorf("cut off, the other %v: gave way although there is a Witness to rule", a)
+		}
+	}
+	if !givesWay("a", awayPaused, &rpc.MemberClaim{NodeId: "b", Away: awayCutOff}, true) {
+		t.Error("a paused node kept the address because there is a Witness")
+	}
+	// An older build says nothing about being away, and never gives way by itself.
+	if !givesWay("a", awayCutOff, &rpc.MemberClaim{NodeId: "b"}, false) {
+		t.Error("kept an address a member of an older build holds")
+	}
+}
+
+func TestStandingStillIsNoticed(t *testing.T) {
+	start := time.Now()
+	g := &awayGuard{}
+	if gap := g.noteBeat(start); gap != 0 {
+		t.Fatalf("the first beat found a pause of %v", gap)
+	}
+	if g.noteBeat(start.Add(time.Hour)); g.now(start.Add(time.Hour)) != awayNo {
+		t.Error("a pause found before the failover limit is known")
+	}
+	g = &awayGuard{}
+	g.noteBeat(start)
+	g.observe(5*time.Second, true)
+
+	if at := start.Add(2400 * time.Millisecond); g.now(at) != awayNo || g.noteBeat(at) != 0 {
+		t.Error("2.4s taken for a pause; half the failover limit is 2.5s")
+	}
+	at := start.Add(7 * time.Second)
+	if got := g.now(at); got != awayPaused {
+		t.Errorf("before the beat that notices it the node says %v; want paused", got)
+	}
+	if gap := g.noteBeat(at); gap != 4600*time.Millisecond {
+		t.Errorf("pause of %v; want 4.6s", gap)
+	}
+	if got := g.now(at); got != awayPaused {
+		t.Errorf("after the beat the node says %v; want paused", got)
+	}
+
+	// Paused again while settling the first one: that one is not settled.
+	gen := g.generation()
+	at = at.Add(5 * time.Second)
+	g.noteBeat(at)
+	if g.settled(gen); g.now(at) != awayPaused {
+		t.Error("settling an earlier pause ended a later one")
+	}
+	if g.settled(g.generation()); g.now(at) != awayNo {
+		t.Error("still paused after settling")
+	}
+}
+
+// A suspended machine's monotonic clock can stand still with it, and the wall clock can be
+// set back while the daemon is paused. Neither hides the pause.
+func TestAPauseThatOnlyOneClockSawIsNoticed(t *testing.T) {
+	const pause = 10 * time.Second
+	beat := time.Now()
+	woke := beat.Add(pause) // moves both clocks
+
+	suspended := withMonotonic(woke, -pause)
+	if mono, wall := suspended.Sub(beat), suspended.Round(0).Sub(beat.Round(0)); mono != 0 || wall != pause {
+		t.Fatalf("fixture: %v by the monotonic clock and %v by the wall clock; want 0s and %v", mono, wall, pause)
+	}
+	if got := stoodStill(beat, suspended); got != pause {
+		t.Errorf("suspended: stood still for %v; want %v", got, pause)
+	}
+
+	setBack := withMonotonic(beat, pause)
+	if mono, wall := setBack.Sub(beat), setBack.Round(0).Sub(beat.Round(0)); mono != pause || wall != 0 {
+		t.Fatalf("fixture: %v by the monotonic clock and %v by the wall clock; want %v and 0s", mono, wall, pause)
+	}
+	if got := stoodStill(beat, setBack); got != pause {
+		t.Errorf("clock set back: stood still for %v; want %v", got, pause)
+	}
+}
+
+// withMonotonic moves only the monotonic reading of at. The time package has no way to do
+// that; the reading is the second field of a Time.
+func withMonotonic(at time.Time, by time.Duration) time.Time {
+	*(*int64)(unsafe.Add(unsafe.Pointer(&at), unsafe.Sizeof(uint64(0)))) += int64(by)
+	return at
+}
+
+// The beat has to go on while settling waits for something, or the wait is taken for a pause.
+func TestTheBeatDoesNotWaitForSettling(t *testing.T) {
+	g := &awayGuard{}
+	g.observe(1600*time.Millisecond, true)
+	release := make(chan struct{})
+	var once sync.Once
+	g.start(func(time.Time) { <-release })
+	defer once.Do(func() { close(release) })
+	defer g.stop()
+	time.Sleep(1500 * time.Millisecond)
+	if got := g.now(time.Now()); got != awayNo {
+		t.Errorf("reads %v while settling is waiting", got)
+	}
+}
+
+func TestLosingTheMajorityIsBeingCutOffUntilSettled(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}, "c": nil})["a"]
+	ports := map[string]string{}
+	for _, id := range []string{"b", "c"} {
+		ports[id] = a.config.Nodes[id].Port
+		a.config.Nodes[id].Port = "1"
+	}
+	now := time.Now()
+	a.memberList.GetMemberByID("b").SetLastResponse(now.Add(-4 * time.Second))
+	a.settleIfAway(now)
+	if got := a.away.now(now); got != awayNo {
+		t.Fatalf("reads %v with b heard inside the failover limit", got)
+	}
+	now = now.Add(2 * time.Second)
+	a.settleIfAway(now)
+	if got := a.away.now(now); got != awayCutOff {
+		t.Fatalf("reads %v with nobody heard for the failover limit; want cut off", got)
+	}
+	// Back, before any health check has seen it.
+	for id, port := range ports {
+		a.config.Nodes[id].Port = port
+	}
+	now = now.Add(awayRetry)
+	a.settleIfAway(now)
+	if got := heldBy(a, "a"); len(got) != 0 || a.away.now(now) != awayNo {
+		t.Errorf("a holds %v and reads %v; want nothing, and settled", got, a.away.now(now))
+	}
+	// Their answers count as hearing them, or the next look finds it cut off again.
+	a.settleIfAway(now)
+	if got := a.away.now(now); got != awayNo {
+		t.Errorf("reads %v right after settling with both of them", got)
+	}
+}
+
+func TestActivePassiveIsLeftToItsOwnRule(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}, "c": nil})["a"]
+	a.config.Pulse.Mode = "active-passive"
+	a.memberList.GetMemberByID("b").SetLastResponse(time.Now())
+	makeAway(a, awayPaused)
+	a.settleIfAway(time.Now())
+	if got := heldBy(a, "a"); len(got) != 1 {
+		t.Errorf("a holds %v; want it untouched", got)
+	}
+	if got := a.away.now(time.Now()); got != awayNo {
+		t.Errorf("reads %v; want settled, or a later switch of mode would find it away", got)
+	}
+}
+
+// The others learn what this node holds from its own report, so the report has to wait
+// until this node knows itself.
+func TestANodeThatJustPausedDoesNotReportWhatItHeld(t *testing.T) {
+	const x = "10.0.0.1/24"
+	servers := newAwayCluster(t, map[string][]string{"a": {x}, "b": nil, "c": nil})
+	a, b := servers["a"], servers["b"]
+	states := map[string]membership.MemberStatus{"a": membership.StatusActive, "b": membership.StatusActive, "c": membership.StatusActive}
+
+	a.away.observe(5*time.Second, true)
+	a.away.mu.Lock()
+	a.away.paused, a.away.pausedAt = true, time.Now()
+	a.away.mu.Unlock()
+	if err := a.BroadcastClusterState(states, 5, "a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := heldBy(b, "a"); len(got) != 0 {
+		t.Errorf("b was told a holds %v", got)
+	}
+
+	// With nobody to ask it cannot stay quiet for good.
+	a.away.mu.Lock()
+	a.away.pausedAt = time.Now().Add(-6 * time.Second)
+	a.away.mu.Unlock()
+	if a.CatchingUp() {
+		t.Error("still just paused after the failover limit")
+	}
+	if err := a.BroadcastClusterState(states, 6, "a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := heldBy(b, "a"); len(got) != 1 {
+		t.Errorf("b has a holding %v; want its report", got)
+	}
+}
+
+// keeperPeer holds addresses and records what it is asked to bring up.
+type keeperPeer struct {
+	rpc.UnimplementedServerServer
+	claim *rpc.MemberClaim
+	up    chan *rpc.UpIpRequest
+	hold  chan struct{} // while open, the announcement goes on
+}
+
+func (p *keeperPeer) WitnessReport(context.Context, *rpc.WitnessReportRequest) (*rpc.WitnessReportResponse, error) {
+	return &rpc.WitnessReportResponse{Success: true, Self: p.claim}, nil
+}
+
+func (p *keeperPeer) BringUpIP(_ context.Context, req *rpc.UpIpRequest) (*rpc.UpIpResponse, error) {
+	p.up <- req
+	if p.hold != nil {
+		<-p.hold
+	}
+	return &rpc.UpIpResponse{Success: true}, nil
+}
+
+// This node answered for the address after the other had announced it, so it is announced
+// once more, and only after this node has let go.
+func TestTheMemberThatTookOverAnnouncesAgain(t *testing.T) {
+	const x, y = "10.0.0.1/24", "10.0.0.2/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x, y}, "b": nil})["a"]
+	peer := &keeperPeer{up: make(chan *rpc.UpIpRequest, 4), hold: make(chan struct{}),
+		claim: &rpc.MemberClaim{NodeId: "b", Status: rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, ActiveIps: []string{x}}}
+	setVoterAddress(t, a, "b", serveVoter(t, peer))
+	a.config.Groups = map[string][]string{"web": {x, y}}
+	a.config.Nodes["b"].IPGroups = map[string][]string{"eth7": {"web"}}
+	released := false
+	release := a.releaseSelf
+	a.releaseSelf = func(ctx context.Context, ips []string) error {
+		if len(peer.up) != 0 {
+			t.Error("announced before this node had let go")
+		}
+		released = true
+		return release(ctx, ips)
+	}
+	makeAway(a, awayPaused)
+
+	a.settleIfAway(time.Now())
+	if !released {
+		t.Fatal("nothing released")
+	}
+	select {
+	case req := <-peer.up:
+		if req.Iface != "eth7" || !slices.Equal(req.Ips, []string{x}) {
+			t.Errorf("asked for %v on %s; want only %s on eth7", req.Ips, req.Iface, x)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the member that took over was not asked to announce")
+	}
+
+	// Moving the address now would have two nodes announcing it.
+	if a.away.now(time.Now()) != awayNo || !a.CatchingUp() {
+		t.Error("done catching up while the other member is still announcing")
+	}
+	close(peer.hold)
+	for end := time.Now().Add(5 * time.Second); a.CatchingUp(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("still catching up after the announcement")
+		}
+	}
+}
+
+// A Witness holds nothing and a node alone has nobody to ask.
+func TestTheWitnessAndANodeAloneAreNeverAway(t *testing.T) {
+	s := newVotingServer(t, "a")
+	s.config.Nodes = map[string]*config.Node{"a": s.config.Nodes["a"]}
+	s.memberList.UpdateConfig(s.config)
+	makeAway(s, awayCutOff)
+	s.settleIfAway(time.Now())
+	if got := s.away.now(time.Now()); got != awayNo {
+		t.Errorf("a node alone reads %v", got)
+	}
+
+	_, _, w := newWitnessTrio(t, "")
+	w.settleIfAway(time.Now())
+	if got := w.away.now(time.Now()); got != awayNo {
+		t.Errorf("the Witness reads %v", got)
+	}
+}
+
+// A member that is not Active serves nothing, whatever its list still says: giving way to
+// it would leave the address nowhere.
+func TestOnlyAnActiveMemberIsGivenWayTo(t *testing.T) {
+	const x = "10.0.0.1/24"
+	claim := &rpc.MemberClaim{NodeId: "b", ActiveIps: []string{x}}
+	for status, want := range map[rpc.MemberStatusEnum]int{
+		rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE:      1,
+		rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE:     0,
+		rpc.MemberStatusEnum_MEMBER_STATUS_MAINTENANCE: 0,
+	} {
+		claim.Status = status
+		if got := servedElsewhere("a", awayPaused, []string{x}, []*rpc.MemberClaim{claim}, false); len(got["b"]) != want {
+			t.Errorf("b %v: gives up %v; want %d addresses", status, got, want)
+		}
+	}
+}
+
+// Another node can have been given a member's address meanwhile. Its answer is not that
+// member's, and does not help to a majority.
+func TestAnAnswerFromAnotherNodeDoesNotCount(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": nil, "c": nil})["a"]
+	peer := &keeperPeer{claim: &rpc.MemberClaim{NodeId: "z", Status: rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, ActiveIps: []string{x}}}
+	setVoterAddress(t, a, "b", serveVoter(t, peer))
+	a.config.Nodes["c"].Port = "1"
+	makeAway(a, awayPaused)
+	a.settleIfAway(time.Now())
+	if got := heldBy(a, "a"); len(got) != 1 || a.away.now(time.Now()) != awayPaused {
+		t.Errorf("a holds %v and reads %v; want it untouched, and still paused", got, a.away.now(time.Now()))
+	}
+}
+
+// All of it hangs on the daemon starting the beat with its health checks.
+func TestTheDaemonSettlesByItselfUntilItStops(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}, "c": nil})["a"]
+	a.ipMonitor = nil // it would act on the machine's own interfaces
+	makeAway(a, awayPaused)
+	a.startHealthChecker(a.config)
+	stopped := false
+	defer func() {
+		if !stopped {
+			a.Stop()
+		}
+	}()
+	for end := time.Now().Add(5 * time.Second); a.away.now(time.Now()) != awayNo; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("still away 5s after the daemon started its health checks")
+		}
+	}
+	if got := heldBy(a, "a"); len(got) != 0 {
+		t.Errorf("a still holds %v", got)
+	}
+
+	a.Stop()
+	stopped = true
+	a.away.mu.Lock()
+	defer a.away.mu.Unlock()
+	select {
+	case <-a.away.stopCh:
+	default:
+		t.Error("the beat goes on after Stop")
+	}
+}

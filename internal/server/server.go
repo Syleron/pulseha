@@ -240,7 +240,9 @@ type Server struct {
 	// see witnessHistory. witnessLoopStop, set once the loop that does this
 	// node's part of arbitration is running, ends it; witnessLoopOver keeps a
 	// start that arrives after Stop from running it. Both under witnessLoopMu.
-	witnessHistory  witnessHistory
+	witnessHistory witnessHistory
+	// away is whether this node has been out of the cluster; see away.go.
+	away            awayGuard
 	witnessFence    witnessFence
 	witnessLoopMu   pulselock.Mutex
 	witnessLoopStop chan struct{}
@@ -828,6 +830,7 @@ func (s *Server) startHealthChecker(cfg *config.Config) {
 	// On the same tick and the same precondition: arbitration has nothing to do
 	// before there is a cluster to arbitrate.
 	s.startWitnessLoop(interval)
+	s.away.start(s.settleIfAway)
 
 	// The IP monitor is started here, with the health checker, because the two share a
 	// precondition and a trigger: neither can run without a configured cluster, and both
@@ -855,6 +858,7 @@ func (s *Server) Stop() {
 	// propagate, and so an in-flight retry loop cannot outlive the server.
 	s.stopConfigBroadcaster()
 	s.stopWitnessLoop()
+	s.away.stop()
 	s.stopWitnessListener()
 
 	// Best-effort convergence hint: broadcast we're going down so peers can elect a new active
@@ -1931,7 +1935,7 @@ func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID, targetID st
 		return false, true, why
 	}
 
-	resp, err := remoteClient.Server().MakePassive(ctx, &rpc.MakePassiveRequest{NodeId: nodeID})
+	resp, err := remoteClient.Server().MakePassive(ctx, &rpc.MakePassiveRequest{NodeId: nodeID, HandoffTo: targetID})
 	if err != nil {
 		// The socket answered a moment ago, so a deadline here genuinely means the peer took
 		// the call and never finished — alive, and still owning its IPs. Unavailable means the
@@ -2199,6 +2203,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 	// independently of shouldDemote/isTargetNodePromotion, because an election-driven
 	// self-promotion takes neither of those paths yet is exactly the case that dual-homes the
 	// group (docs/TEST-PLAN.md TC-6).
+	releasedOnRequest := false
 	if prevActiveID == "" && len(unconfirmedIncumbents) > 0 {
 		for _, id := range unconfirmedIncumbents {
 			// Must be bounded: without a deadline a wedged peer hangs this goroutine forever
@@ -2230,6 +2235,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			mpCancel()
 			if released {
 				s.logger.Info("PROMOTE_ASYNC: Confirmed unreachable node released its floating IPs", "node_id", id)
+				releasedOnRequest = true
 				continue
 			}
 
@@ -2333,6 +2339,17 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				}
 			}
 		}
+	}
+
+	// A node that released on request is up again, usually because its daemon has just
+	// been let run: it answered nobody until then. Both nodes are Passive now, so it would
+	// elect itself while this one brings the group up, and its view of this node, sent at a
+	// newer epoch, would demote this one half-way. The same gap as Step 1's, held shut the
+	// same way. Not until here: elections run every second while one is being confirmed, and
+	// one that stands down above would end the guard of the one that goes on.
+	if releasedOnRequest {
+		endHandoff := s.beginHandoff(targetNodeID)
+		defer endHandoff()
 	}
 
 	// Step 2: Promote target node
@@ -8400,8 +8417,14 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 				// accurate view of the assignment map. Without this, a peer that
 				// takes over as redistribution coordinator wouldn't know which
 				// IPs this node held when it failed.
-				payload["sender_id"] = localID
-				payload["sender_active_ips"] = selfReportedAddresses(localMember)
+				//
+				// Not while this node has just been let run again: until it has asked,
+				// what it would report is what it held before it stood still, and the
+				// others would take that for a second holder.
+				if !s.away.justPaused(time.Now()) {
+					payload["sender_id"] = localID
+					payload["sender_active_ips"] = selfReportedAddresses(localMember)
+				}
 			}
 		}
 	}
