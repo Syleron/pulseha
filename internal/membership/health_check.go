@@ -492,16 +492,13 @@ func (h *HealthChecker) performHealthChecks() {
 			member.Hostname, StatusToString(member.Status)))
 	}
 
-	// The members recorded as Active that said they are not, and those that said they are.
-	var denied, saidActive []*Member
+	// The members that answered, and of those the ones recorded as Active that said they are not.
+	var answered, denied []*Member
 
 	for ; probing > 0; probing-- {
 		probe := <-probes
 		member, isReachable := probe.member, probe.reachable
 		wasUnknown, reportedRole, responseTime := probe.wasUnknown, probe.role, probe.took
-		if reportedRole == StatusActive {
-			saidActive = append(saidActive, member)
-		}
 
 		if probe.deep {
 			// One-shot. A node that stays unresolved falls back to the
@@ -595,6 +592,8 @@ func (h *HealthChecker) performHealthChecks() {
 			continue
 		}
 
+		answered = append(answered, member)
+
 		// Node is reachable - update latency once
 		member.Latency = fmt.Sprintf("%.2fms", float64(responseTime.Nanoseconds())/1000000)
 
@@ -646,14 +645,16 @@ func (h *HealthChecker) performHealthChecks() {
 
 	// Last, because what they are recorded as is broadcast below as a decision, and the pass can
 	// have taken seconds since they were asked.
-	for _, member := range denied {
-		if h.correctDeniedActive(member, saidActive, activePatience) {
+	if len(denied) > 0 {
+		for _, member := range h.correctDeniedActives(denied, answered, activePatience) {
 			statusChanges = append(statusChanges, fmt.Sprintf("%s was recorded as Active and reports %s",
 				member.Hostname, StatusToString(member.GetStatus())))
 		}
-		member.mu.Lock()
-		addStatus(member)
-		member.mu.Unlock()
+		for _, member := range denied {
+			member.mu.Lock()
+			addStatus(member)
+			member.mu.Unlock()
+		}
 	}
 
 	// Sort status for consistent comparison (status without latency)
@@ -779,34 +780,48 @@ func (h *HealthChecker) performHealthChecks() {
 	}
 }
 
-// correctDeniedActive records what a member recorded as Active, and that has just denied it,
-// says it is, and reports whether it did.
+// correctDeniedActives records what members recorded as Active, and that have just denied it, say
+// they are, and returns those it did that for.
 //
-// Its daemon was replaced before anybody missed it, and its peers had asked the old one. That
-// has to be put right here: a known Active refuses every election, and the member's own
+// Such a member's daemon was replaced before anybody missed it, and its peers had asked the old
+// one. That has to be put right here: a known Active refuses every election, and the member's own
 // broadcasts are ignored while they are at an epoch its peers already have, under another leader.
 //
-// The record is broadcast at the next epoch, and demotes a node that has become Active since it
-// was asked. So the member is asked again, and nothing is done while another says it is Active
-// and is not recorded as such: its own broadcast is on the way, and corrects this too. Nor
-// during a handoff, whose previous Active is Passive on purpose (#266).
-func (h *HealthChecker) correctDeniedActive(member *Member, saidActive []*Member, patience time.Duration) bool {
-	for _, other := range saidActive {
-		if other.GetStatus() != StatusActive {
-			return false
+// The record is broadcast at the next epoch, with that of everybody else, and demotes any node
+// that has become Active and is not recorded as such yet. So everybody that answered in this pass
+// is asked again, at once, and nothing is done if there is such a node: it is serving, and its own
+// broadcast normally corrects this too. Nor is anything done for a member that is part of a
+// handoff, whose previous Active is Passive on purpose (#266).
+func (h *HealthChecker) correctDeniedActives(denied, answered []*Member, patience time.Duration) []*Member {
+	probes := make(chan memberProbe, len(answered))
+	for _, member := range answered {
+		go func(member *Member) { probes <- h.probeMember(member, true, false) }(member)
+	}
+	again := make(map[*Member]memberProbe, len(answered))
+	elected := false
+	for range answered {
+		probe := <-probes
+		again[probe.member] = probe
+		elected = elected || probe.role == StatusActive && probe.member.GetStatus() != StatusActive
+	}
+	if elected {
+		return nil
+	}
+
+	var corrected []*Member
+	for _, member := range denied {
+		probe := again[member]
+		if !probe.reachable || probe.handoffTo != "" {
+			continue
 		}
+		member.mu.Lock()
+		if member.deniesActiveLocked(probe.role, probe.asked, patience) {
+			member.setClaimLocked(Claim{Status: probe.role})
+			corrected = append(corrected, member)
+		}
+		member.mu.Unlock()
 	}
-	again := h.probeMember(member, true, false)
-	if !again.reachable || again.handoffTo != "" {
-		return false
-	}
-	member.mu.Lock()
-	defer member.mu.Unlock()
-	if !member.deniesActiveLocked(again.role, again.asked, patience) {
-		return false
-	}
-	member.setClaimLocked(Claim{Status: again.role})
-	return true
+	return corrected
 }
 
 // memberProbe is what one health check of one peer found.

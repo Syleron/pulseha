@@ -1,6 +1,7 @@
 package membership
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,12 +254,53 @@ func TestAPeerElectedDuringThePassIsNotBroadcastAsPassive(t *testing.T) {
 	}
 }
 
-// Nor is a peer that has just become Active in its place, and is not recorded as such yet.
-func TestADenialWaitsForTheBroadcastOfTheNextActive(t *testing.T) {
-	h, peer, _ := newDeniedActiveChecker(t)
-	next := listeningPeer(t, "node-next", "host-next")
+// newDeniedActiveTrio adds a third member to newDeniedActiveChecker.
+func newDeniedActiveTrio(t *testing.T) (h *HealthChecker, peer, next *Member) {
+	t.Helper()
+	h, peer, _ = newDeniedActiveChecker(t)
+	next = listeningPeer(t, "node-next", "host-next")
 	h.members.Config().Nodes[next.ID] = &config.Node{Hostname: next.Hostname, IP: next.IP, Port: next.Port}
 	h.members = newAATestMemberList(h.members.Config(), h.members.GetMemberByID("node-local"), peer, next)
+	return h, peer, next
+}
+
+// Any other can have been elected too since it was asked, or was not asked in this pass at all:
+// four in five only ask the member that has not confirmed it is Active.
+func TestAnotherElectedDuringThePassIsNotBroadcastAsPassive(t *testing.T) {
+	for _, full := range []bool{true, false} {
+		h, peer, next := newDeniedActiveTrio(t)
+		stub := &stubServer{members: h.members}
+		h.server = stub
+		peer.SetStatus(StatusActive)
+		peer.mu.Lock()
+		peer.deniedAt = time.Now().Add(-time.Hour) // its time to come up has run out
+		peer.activeSince = peer.deniedAt
+		peer.mu.Unlock()
+		// Passive the first time it is asked in a full pass. The others do not ask it at all
+		// until the denial, by when it has been elected.
+		var asked atomic.Int32
+		h.deepCheck = func(m *Member) (membershipVerdict, MemberStatus) {
+			if m == peer || full && asked.Add(1) == 1 {
+				return membershipConfirmed, StatusPassive
+			}
+			return membershipConfirmed, StatusActive
+		}
+		if full {
+			h.deepCheckCounter = 4
+		}
+		h.performHealthChecks()
+		if stub.broadcastStates[next.ID] == StatusPassive && stub.broadcastStates[peer.ID] == StatusPassive {
+			t.Errorf("full pass %v: broadcast %v, and %s had just been elected", full, stub.broadcastStates, next.ID)
+		}
+		if got := peer.GetStatus(); got != StatusActive {
+			t.Errorf("full pass %v: recorded as %v before the new Active is known", full, got)
+		}
+	}
+}
+
+// Nor is a peer that has just become Active in its place, and is not recorded as such yet.
+func TestADenialWaitsForTheBroadcastOfTheNextActive(t *testing.T) {
+	h, peer, next := newDeniedActiveTrio(t)
 	peer.SetStatus(StatusActive)
 	peer.mu.Lock()
 	peer.saidActive = true
