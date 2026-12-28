@@ -105,6 +105,33 @@ func TestActiveActiveBringUpKernel(t *testing.T) {
 		})
 	}
 	t.Run("an address removed meanwhile", func(t *testing.T) { removeWhileBringingUp(t, iface) })
+	t.Run("an address that comes up while leaving", func(t *testing.T) { leaveWhileBringingUp(t, iface) })
+}
+
+// Found in review: an address that was being brought up when this node left came up after the
+// others had been dropped, and nothing took it down.
+func leaveWhileBringingUp(t *testing.T, iface string) {
+	s := newRemovalServer(t)
+	ips := []string{"10.254.70.1/24", "10.254.70.2/24"}
+	s.config.Groups = map[string][]string{"group": ips}
+	s.config.Nodes["a"].IPGroups = map[string][]string{iface: {"group"}}
+	first := true
+	s.releaseIP = func(iface, ip string) error {
+		err := network.BringIPdown(iface, ip)
+		if ip == ips[1] && first {
+			first = false
+			if err := network.BringIPup(iface, ips[0]); err != nil {
+				t.Error(err)
+			}
+		}
+		return err
+	}
+	s.leaveCluster()
+	for _, ip := range ips {
+		if held, _, err := network.CheckIfIPExists(ip); err != nil || held || first {
+			t.Errorf("%s is up after leaving (%v)", ip, err)
+		}
+	}
 }
 
 // Found in review, 20 times out of 20: removed in the middle of this node bringing up its

@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -558,6 +559,10 @@ func (s *Server) leaveCluster() {
 	// The reconfigure a config starts would put back the listener and the health checks.
 	s.reconfigureMu.Lock()
 	defer s.reconfigureMu.Unlock()
+	// Peers can still call until the listener is stopped, below. What they give this node
+	// now, an address or a member, would outlast the cluster here.
+	s.dropping.Store(true)
+	defer s.dropping.Store(false)
 
 	s.RLock()
 	in := s.config.Pulse.LocalNode != ""
@@ -591,7 +596,6 @@ func (s *Server) leaveCluster() {
 			_ = release(iface, ip)
 		}
 	}
-	s.memberList.Clear()
 
 	// Another config is put in place, and the one in use is not emptied: what others are
 	// reading it for, without the lock, would end the daemon.
@@ -605,14 +609,73 @@ func (s *Server) leaveCluster() {
 	serving := s.grpcServer
 	s.grpcServer, s.grpcServerTLS = nil, false
 	s.Unlock()
+	// After the config is replaced, for clearMembersIfLeft.
 	s.memberList.UpdateConfig(next)
+	s.memberList.Clear()
 	// Not under the lock: the file write would stall everything else on this daemon.
 	if err := next.Save(); err != nil {
 		s.logger.Warn("Failed to save config after leave", "error", err)
 	}
 	s.closePeerClients()
 	if serving != nil {
-		serving.GracefulStop()
+		s.stopServing(serving, leaveServingLimit)
+	}
+	// One that was coming up when this began, and got there after the drop above.
+	for iface, ips := range carried {
+		for _, ip := range stillUp(iface, ips) {
+			s.logger.Warn("A floating IP came up while leaving; releasing it", "iface", iface, "ip", ip)
+			_ = release(iface, ip)
+		}
 	}
 	s.logger.Info("Left the cluster")
+}
+
+// stillUp returns which of ips are up on iface.
+func stillUp(iface string, ips []string) (up []string) {
+	inventory, err := network.BuildIPInventory()
+	if err != nil {
+		return nil // no netlink, and so nothing that could release them either
+	}
+	heldOn := ipInventoryLookup(inventory)
+	for _, ip := range ips {
+		if held, on := heldOn(ip); held && on == iface {
+			up = append(up, ip)
+		}
+	}
+	return up
+}
+
+// leaveServingLimit is how long a node that leaves waits for the calls it is answering.
+var leaveServingLimit = 5 * time.Second
+
+// stopServing stops a listener. The calls in progress are waited for up to limit, and then
+// cut off. Without a limit a call that waits for the caller of this, such as a join while this
+// node is told to join as well, would keep both waiting for good.
+func (s *Server) stopServing(srv *grpc.Server, limit time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		srv.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(limit):
+	}
+	s.logger.Warn("Calls from other nodes did not finish; cutting them off", "after", limit)
+	srv.Stop()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+	}
+}
+
+// clearMembersIfLeft empties the member list if this node has left. It is for what fills the
+// list from a config it took a moment ago: leaveCluster replaces the config and then clears the
+// list, so either it clears what was added, or this sees that the node has left.
+func (s *Server) clearMembersIfLeft() {
+	if cfg := s.currentConfig(); s.leftAs.Load() != nil && cfg.Pulse.LocalNode == "" && len(cfg.Nodes) == 0 {
+		s.memberList.UpdateConfig(cfg)
+		s.memberList.Clear()
+	}
 }

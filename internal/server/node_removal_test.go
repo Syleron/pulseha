@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,6 +30,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/packages/config"
@@ -670,6 +674,166 @@ func TestANodeThatIsAboutToBeRemovedPublishesNothing(t *testing.T) {
 		if err != nil || !r.Success || !s.currentConfig().Nodes["a"].Maintenance || s.loadConfigStamp().version != before+step.version {
 			t.Errorf("leaving %v: %+v, %v, version %d after %d", step.leaving, r, err, s.loadConfigStamp().version, before)
 		}
+	}
+}
+
+// clusterCaller serves s as its cluster listener does, and returns a connection to it.
+func clusterCaller(t *testing.T, s *Server) *grpc.ClientConn {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _, err := s.newClusterGRPCServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.grpcServer = srv
+	go srv.Serve(listener)
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close(); srv.Stop() })
+	return conn
+}
+
+func doneWithin(t *testing.T, limit time.Duration, what string, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(limit):
+		t.Fatalf("%s was not done after %v", what, limit)
+	}
+}
+
+// The operator tells this node to join while it leaves, and another node asks to join through
+// it. The leave waits for the call it is answering, and that one for the command.
+func TestLeavingWhileTwoJoinsWait(t *testing.T) {
+	s := newRemovalServer(t)
+	conn := clusterCaller(t, s)
+	releasing, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s.releaseIP = func(string, string) error {
+		once.Do(func() { close(releasing); <-goOn })
+		return nil
+	}
+	left := make(chan struct{})
+	go func() { s.leaveCluster(); close(left) }()
+	doneWithin(t, 5*time.Second, "the first release", releasing)
+	var joins sync.WaitGroup
+	joins.Go(func() {
+		_, _ = s.InitiateJoin(t.Context(), &rpc.InitiateJoinRequest{TargetHost: "127.0.0.1", TargetPort: "1", Token: "x"})
+	})
+	time.Sleep(100 * time.Millisecond)
+	joins.Go(func() {
+		r, err := rpc.NewCLIClient(conn).Join(t.Context(), &rpc.JoinRequest{NodeId: "z", Hostname: "z", BindIp: "127.0.0.1", BindPort: "9"})
+		if err == nil && r.Success {
+			t.Errorf("let in by a node that is leaving: %+v", r)
+		}
+	})
+	time.Sleep(100 * time.Millisecond)
+	close(goOn)
+	doneWithin(t, leaveServingLimit-time.Second, "the leave", left)
+	joins.Wait()
+	if cfg := s.currentConfig(); len(cfg.Nodes) > 0 || s.memberList.GetMemberCount() > 0 {
+		t.Errorf("nodes %s, %d members", nodeIDs(cfg), s.memberList.GetMemberCount())
+	}
+}
+
+// The call that has this node leave is one that the leave waits for.
+func TestLeavingByACallFromAnotherNodeEnds(t *testing.T) {
+	limit := leaveServingLimit
+	leaveServingLimit = 100 * time.Millisecond
+	t.Cleanup(func() { leaveServingLimit = limit })
+	s := newRemovalServer(t)
+	delete(s.config.Nodes, "b")
+	delete(s.config.Nodes, "c")
+	_, _ = rpc.NewCLIClient(clusterCaller(t, s)).Leave(t.Context(), &rpc.LeaveRequest{})
+	free := make(chan struct{})
+	go func() { s.reconfigureMu.Lock(); s.reconfigureMu.Unlock(); close(free) }() //nolint:staticcheck // only waited for
+	doneWithin(t, 5*time.Second, "the leave", free)
+	if id := s.currentConfig().Pulse.LocalNode; id != "" {
+		t.Errorf("still in the cluster as %q", id)
+	}
+}
+
+func TestANodeThatIsLeavingTakesNothingOn(t *testing.T) {
+	s := newRemovalServer(t)
+	asked := 0
+	s.releaseIP = func(iface, ip string) error {
+		asked++
+		up, err := s.BringUpIP(t.Context(), &rpc.UpIpRequest{Iface: iface, Ips: []string{ip}})
+		if err != nil || up.Success || up.Message != errLeaving.Error() {
+			t.Errorf("took %s: %+v, %v", ip, up, err)
+		}
+		joined, err := s.HandleNodeJoin(t.Context(), &rpc.JoinRequest{NodeId: "z", Hostname: "z", BindIp: "127.0.0.1", BindPort: "9"})
+		if err != nil || joined.Success {
+			t.Errorf("let a node in: %+v, %v", joined, err)
+		}
+		return nil
+	}
+	if s.leaveCluster(); asked == 0 || s.dropping.Load() {
+		t.Errorf("asked %d times, dropping %v", asked, s.dropping.Load())
+	}
+}
+
+// The join was let in by the token of a cluster that this node has left by the time it is added.
+func TestAJoinThroughANodeThatHasJustLeft(t *testing.T) {
+	s := newRemovalServer(t)
+	cluster := s.config
+	cluster.Lock() // held where the join looks at the nodes
+	answer := make(chan *rpc.JoinResponse, 1)
+	go func() {
+		r, _ := s.HandleNodeJoin(t.Context(), &rpc.JoinRequest{NodeId: "z", Hostname: "z", BindIp: "127.0.0.1", BindPort: "9"})
+		answer <- r
+	}()
+	time.Sleep(200 * time.Millisecond)
+	id := "a"
+	s.leftAs.Store(&id)
+	s.Lock()
+	s.config = &config.Config{Nodes: map[string]*config.Node{}, Groups: map[string][]string{}}
+	s.Unlock()
+	cluster.Unlock()
+	if r := <-answer; r == nil || r.Success {
+		t.Errorf("answered %+v", r)
+	}
+	if cfg := s.currentConfig(); len(cfg.Nodes) > 0 || s.memberList.GetMemberCount() > 0 {
+		t.Errorf("nodes %s, %d members", nodeIDs(cfg), s.memberList.GetMemberCount())
+	}
+}
+
+// A member that is left over counts as a node that cannot be asked, and holds up the promotions
+// of the next cluster.
+func TestNoMemberIsLeftWhenAConfigArrivesWhileLeaving(t *testing.T) {
+	for i := range 80 {
+		s := newRemovalServer(t)
+		payload := configPayload(t, s, "b", s.loadConfigStamp().version+1, func(cfg *config.Config) { cfg.Groups["new"] = []string{} })
+		var both sync.WaitGroup
+		both.Go(func() { _, _ = s.ConfigSync(t.Context(), &rpc.ConfigSyncRequest{Config: payload}) })
+		both.Go(func() {
+			time.Sleep(time.Duration(i%40) * 25 * time.Microsecond)
+			s.leaveCluster()
+		})
+		both.Wait()
+		s.asyncReconfigures.Wait()
+		if cfg := s.currentConfig(); len(cfg.Nodes) > 0 || s.memberList.GetMemberCount() > 0 || s.memberList.Config() != cfg {
+			t.Fatalf("run %d: nodes %s, %d members", i, nodeIDs(cfg), s.memberList.GetMemberCount())
+		}
+	}
+}
+
+func TestANodeThatJoinedAgainPutsItselfBack(t *testing.T) {
+	s := newRemovalServer(t)
+	s.config.Removed = []config.RemovedNode{{ID: "a", Change: 2}}
+	version := s.loadConfigStamp().version + 1
+	syncFrom(t, s, "b", version, func(cfg *config.Config) {
+		delete(cfg.Nodes, "a")
+		cfg.Pulse.LocalNode = "b"
+		cfg.Removed = []config.RemovedNode{{ID: "a", Change: 1}}
+	})
+	if got := s.loadConfigStamp().version; got <= version || nodeIDs(s.currentConfig()) != "a,b,c" {
+		t.Errorf("at version %d after %d, nodes %s: kept to itself", got, version, nodeIDs(s.currentConfig()))
 	}
 }
 

@@ -407,6 +407,8 @@ type Server struct {
 	// leftAs is the id this node last left a cluster with. A config sent before it had left
 	// can arrive when it no longer has an id to be recognised by.
 	leftAs atomic.Pointer[string]
+	// dropping is set while leaveCluster runs.
+	dropping atomic.Bool
 
 	// configRepairs is the same bound for the repair pulls startConfigRepair
 	// spawns. A repair outlives a short test easily -- it makes a gRPC round trip
@@ -939,7 +941,7 @@ func (s *Server) Stop() {
 	s.cliServer = nil
 	s.Unlock()
 	if oldSrv != nil {
-		oldSrv.GracefulStop()
+		s.stopServing(oldSrv, leaveServingLimit)
 	}
 	if oldCli != nil {
 		oldCli.GracefulStop()
@@ -1218,6 +1220,16 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	s.clusterInitMu.Lock()
 	defer s.clusterInitMu.Unlock()
 
+	// The cluster that the caller is let into. This node can leave it meanwhile.
+	held := s.currentConfig()
+	left := func() *rpc.JoinResponse {
+		s.logger.Warn("Refusing join: this node is leaving the cluster", "hostname", req.Hostname)
+		return &rpc.JoinResponse{Success: false, Message: "this node is leaving the cluster; join through another one"}
+	}
+	if s.dropping.Load() {
+		return left(), nil
+	}
+
 	// Check if this is initial cluster creation
 	if s.memberList.GetMemberCount() == 0 && req.Token == "" {
 		if req.Witness {
@@ -1274,7 +1286,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	// Validate cluster token for existing cluster
 	if os.Getenv("PULSEHA_TEST") != "true" {
 		s.logger.Debugf("Validating cluster token for join...")
-		clusterToken := s.config.Pulse.ClusterToken // Direct read - config token shouldn't change during join
+		clusterToken := held.Pulse.ClusterToken
 
 		// Fingerprints, not tokens (#113). This line is the reason an operator
 		// turns debug on -- a join that will not authenticate -- so it is exactly
@@ -1310,7 +1322,6 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 
 	// The Witness rules, checked before anything is touched for the same reason
 	// the bind address is: refusing later would leave the member behind.
-	held := s.currentConfig()
 	held.Lock()
 	refusal := witnessJoinRefusal(held.Nodes, req)
 	held.Unlock()
@@ -1343,6 +1354,12 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	// Add node to config. The server lock is held to the end of the save, so that a removal
 	// or a peer's config cannot put another config in place meanwhile.
 	s.Lock()
+	if s.config.Pulse.LocalNode != held.Pulse.LocalNode {
+		s.Unlock()
+		s.memberList.ForgetMember(nodeID)
+		s.clearMembersIfLeft()
+		return left(), nil
+	}
 	next := s.config.Clone()
 	var replaced []string
 	// Deduplicate any existing node with same hostname or IP:Port
@@ -1395,6 +1412,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 	for _, id := range replaced {
 		s.memberList.ForgetMember(id)
 	}
+	s.clearMembersIfLeft()
 	s.logger.Infof("Successfully joined node %s (ID: %s) to cluster", req.Hostname, nodeID)
 
 	// Post-join: ensure health checker is running and member list is initialized promptly (async)
@@ -1403,6 +1421,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 		if err := s.loadInitialMembers(s.currentConfig()); err != nil {
 			s.logger.Warn("Join receiver failed to load members immediately", "error", err)
 		}
+		s.clearMembersIfLeft()
 	}()
 
 	// Trigger a quick convergence broadcast asynchronously
@@ -2684,6 +2703,10 @@ func (s *Server) HealthCheck(ctx context.Context, req *rpc.HealthCheckRequest) (
 	}, nil
 }
 
+// reconfigureServingLimit is how long Reconfigure waits for the calls in progress. Long, because
+// one can be bringing up a whole group.
+const reconfigureServingLimit = 30 * time.Second
+
 // Reconfigure updates the server configuration in real-time. Serialized via
 // reconfigureMu so concurrent callers (e.g. ConfigSync-triggered reconfigures)
 // don't both attempt to rebind the cluster listener simultaneously.
@@ -2793,7 +2816,7 @@ func (s *Server) Reconfigure() error {
 		s.Unlock()
 		if oldSrv != nil {
 			s.logger.Debug("Stopping existing gRPC server...")
-			oldSrv.GracefulStop()
+			s.stopServing(oldSrv, reconfigureServingLimit)
 		}
 
 		// The replacement instance is startClusterListener's to build. It was
@@ -5720,7 +5743,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			return &rpc.ConfigSyncResponse{Success: false, Message: permanentRejectionPrefix + errNoNodes.Error()}, nil
 		}
 
-		reassertOwnID := false
+		reassertOwnID, ownEntryAdded := false, false
 		var superseded []string
 		// Preserve the local node identity from our existing configuration to avoid adopting remote LocalNode
 		prevLocalID := cur.Pulse.LocalNode
@@ -5736,6 +5759,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					// Shallow copy to avoid aliasing
 					copied := *existing
 					newConfig.Nodes[prevLocalID] = &copied
+					ownEntryAdded = true
 
 					// The sender may not have heard that this node rejoined, and
 					// names it by the id it had before. Left there, every member
@@ -5960,7 +5984,8 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 				superseded = append(superseded, nodeID)
 				continue
 			}
-			if (!ok || nIncoming == nil) && change > changeOf(incomingRemoved, nodeID) {
+			lacked := !ok || nIncoming == nil || ownEntryAdded && nodeID == prevLocalID
+			if lacked && change > changeOf(incomingRemoved, nodeID) {
 				reassertMembers = append(reassertMembers, nodeID)
 			}
 			if !ok || nIncoming == nil {
@@ -6135,6 +6160,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		if err := s.loadInitialMembers(installed); err != nil {
 			s.logger.Error("CONFIG_SYNC: Failed to load members after sync", "error", err)
 		}
+		s.clearMembersIfLeft()
 
 		// Seed the assignment map on the node that learns the mode changed, not
 		// only on the node that handled the request. Whoever ends up
@@ -7290,6 +7316,9 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 		return nil, err
 	}
 	s.logger.Infof("RPC BringUpIP on iface %s for %d IP(s)", req.Iface, len(req.Ips))
+	if s.dropping.Load() {
+		return &rpc.UpIpResponse{Success: false, Message: errLeaving.Error()}, nil
+	}
 
 	// Ensure interface exists
 	exists, _ := network.InterfaceExist(req.Iface)
@@ -7367,6 +7396,9 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 		func(iface, ip string) error {
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			if s.dropping.Load() {
+				return errLeaving
 			}
 			return network.BringIPup(iface, ip)
 		})
@@ -7583,16 +7615,16 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	// Serialize with CreateCluster to prevent a TOCTOU race where both pass
 	// ClusterCheck() concurrently (both see 0 nodes) and both activate as
 	// "first node", producing dual-active in active-passive mode.
+	//
+	// One that is just leaving is waited for first: it still has the address that this node is
+	// about to bind. Not with clusterInitMu held, which a join that it is answering can wait for.
+	s.reconfigureMu.Lock()
+	s.reconfigureMu.Unlock() //nolint:staticcheck // only waited for
 	s.clusterInitMu.Lock()
 	defer s.clusterInitMu.Unlock()
 
-	// Prevent joining if this node is already part of a cluster. One that is just leaving is
-	// waited for: it still has the address that this node is about to bind.
-	s.reconfigureMu.Lock()
-	cfg := s.currentConfig()
-	member := cfg != nil && cfg.ClusterCheck()
-	s.reconfigureMu.Unlock()
-	if member {
+	// Prevent joining if this node is already part of a cluster
+	if cfg := s.currentConfig(); cfg != nil && cfg.ClusterCheck() {
 		s.logger.Warn("InitiateJoin rejected: node is already part of a cluster",
 			"target_host", req.TargetHost)
 		return &rpc.InitiateJoinResponse{Success: false, Message: "node is already part of a cluster; leave first"}, nil
@@ -9065,6 +9097,9 @@ func (s *Server) currentConfig() *config.Config {
 // dropped. isPermanentRejection is prefix-anchored so the classification cannot be
 // changed by editing an error string.
 const permanentRejectionPrefix = "permanent: "
+
+// errLeaving is for an address given to a node that is letting go of its own.
+var errLeaving = errors.New("this node is leaving the cluster")
 
 // errNoNodes is for the config of a node that is in no cluster.
 var errNoNodes = errors.New("the config names no node of a cluster")

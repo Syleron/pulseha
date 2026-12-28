@@ -1,6 +1,6 @@
 # Removing a node is one config change, and it names the node
 
-**Status: accepted, built, verified on real daemons with a Docker rig (2026-12-28).**
+**Status: accepted, built, verified on real daemons with a Docker rig and on three lab nodes (2026-12-28).**
 
 `node remove` used to be a command to every peer in turn: delete this node, and share out what
 it held. The config those peers were left with had no version of its own, the node that was
@@ -59,6 +59,13 @@ A node that leaves by itself starts at 3: it drops its addresses as soon as a pe
   reason, and does so after all if the removal is then refused.
 - **Leaving puts an empty config in place** instead of emptying the one in use. Others read it
   without the lock, and that ended the daemon once on the lab.
+- **A config that names no node is never sent and never taken.** It is what a node holds after it
+  left. Two nodes that leave at once each remove the other, and one of them sent it to a peer that
+  was about to leave too. The peer then had no groups, so it left without releasing its addresses.
+- **Peers can still call a node while it leaves.** It takes no address and lets no node in from the
+  moment it starts to drop its addresses, and looks once more for one that came up meanwhile after
+  its listener has stopped. The calls it is answering then get 5s: one of them can be waiting for
+  the leave itself, for example a join through this node while it is told to join as well.
 - **A node that asks a peer to remove it uses a connection of its own.** The kept ones are closed
   when a peer is removed, so two nodes that left at once each cut off the answer to the other.
 - **The list is not part of the config's fingerprint.** A build without the field drops it from
@@ -67,8 +74,8 @@ A node that leaves by itself starts at 3: it drops its addresses as soon as a pe
 - **Adding and removing a node put a copy of the config in place** instead of editing the one in
   use. Its nodes are read without a lock in many places, and Go ends the process when a map is
   read and written at once. A pointer to the config is therefore a snapshot: ask for the current
-  one again. `systemctl reload` read the file over the config from startup, which brought a
-  removed node back.
+  one again. The copy shares no map with the old one, which has a lock of its own.
+  `systemctl reload` read the file over the config from startup, which brought a removed node back.
 - **The list holds 64 ids.** A node that was away for all of the later changes keeps the member
   until it is removed again.
 
@@ -90,6 +97,8 @@ A node that leaves by itself starts at 3: it drops its addresses as soon as a pe
 - **A node that was cut off keeps its addresses until it reaches another node.** The others take them
   over when it is removed, as they do for any node that does not answer. It lets go within a
   few seconds of being reachable again.
+- **Two nodes that are told to remove each other at the same moment both leave.** A third node can go
+  on listing one of them as down, until it is removed there.
 - **A change made on another node in the few milliseconds between steps 3 and 4 can still be lost.**
   Any two commands on two nodes at once have that risk.
 - **`cluster leave` works on a node that no other node accepts any more.** It leaves without them, and
