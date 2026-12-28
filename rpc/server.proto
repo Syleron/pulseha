@@ -313,6 +313,9 @@ message MakePassiveResponse {
 message UpIpRequest {
     string iface = 1;
     repeated string ips = 2;
+    // Only the addresses the node has up already, which are announced again. The rest
+    // are left alone. An older build ignores this and brings all of them up.
+    bool only_held = 3;
 }
 
 message UpIpResponse {
@@ -753,6 +756,19 @@ message MemberClaim {
     int64 cluster_epoch = 4;
     // The member this one believes is the Elected Node, as of cluster_epoch.
     string elected_node = 5;
+    // Whether the member has been out of the cluster and not yet settled what it
+    // still holds with the others. Of two that hold the same address, the one that
+    // was further away gives it up (ADR-0010). Absent from an older build, which
+    // never gives way by itself.
+    AwayEnum away = 6;
+}
+
+enum AwayEnum {
+    AWAY_NO = 0;
+    // Could not reach a majority of the cluster for longer than the failover limit.
+    AWAY_CUT_OFF = 1;
+    // Its daemon stood still, so what it holds is what it held before that.
+    AWAY_PAUSED = 2;
 }
 
 message WitnessReportRequest {

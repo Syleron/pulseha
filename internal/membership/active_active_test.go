@@ -700,3 +700,25 @@ func TestRebalanceMoveIPsWithoutAGroupTakesAnyAddresses(t *testing.T) {
 		t.Errorf("expected 1 address picked, got %v", got)
 	}
 }
+
+// The Coordinator's view was steady before its daemon stood still, and reads as steady
+// after it. It took the addresses the others had taken over back from them.
+func TestACoordinatorThatIsCatchingUpDoesNotReconcile(t *testing.T) {
+	const x = "10.0.0.1/24"
+	for _, catchingUp := range []bool{true, false} {
+		a := newAATestMember("node-a", "host-a", StatusActive, nil)
+		b := newAATestMember("node-b", "host-b", StatusActive, []string{x, x})
+		h, stub := newAPTestChecker("node-a", a, b)
+		h.members.Config().Pulse.Mode = "active-active"
+		h.members.Config().Groups = map[string][]string{"group1": {x}}
+		h.checksWithoutChange = viewStableCycles
+		stub.catchingUp = catchingUp
+
+		h.reconcileActiveActive(h.members.Members)
+
+		// Collapsing b's double entry is the first thing a pass does.
+		if acted := len(b.GetActiveIPs()) == 1; acted == catchingUp {
+			t.Errorf("catching up %v: reconciled %v", catchingUp, acted)
+		}
+	}
+}

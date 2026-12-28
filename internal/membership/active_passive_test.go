@@ -56,6 +56,7 @@ type stubServer struct {
 	// contestedAt is what each of those was told about another holder.
 	contestedAt   []time.Time
 	heldBack      map[string]bool
+	catchingUp    bool
 	announceFails bool
 
 	// handoff is what HandoffInProgress reports: the target of a handoff this
@@ -151,6 +152,8 @@ func (s *stubServer) MakePassive(ctx context.Context, req *rpc.MakePassiveReques
 // heldBack is what WitnessHeldBack hands back; nil by default, as for a
 // cluster with no Witness.
 func (s *stubServer) WitnessHeldBack() map[string]bool { return s.heldBack }
+
+func (s *stubServer) CatchingUp() bool { return s.catchingUp }
 
 func (s *stubServer) AnnounceNodeIPs(nodeID string, contestedAt time.Time) error {
 	if s.announceFails {

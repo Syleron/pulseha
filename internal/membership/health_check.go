@@ -88,6 +88,9 @@ type ServerReference interface {
 	// says a peer this node cannot see is still serving them, or a Ruling took
 	// them from this node. Never blocks; empty without a Witness (ADR-0008).
 	WitnessHeldBack() map[string]bool
+	// This node has been out of the cluster and is not done settling with the others what
+	// it still holds (ADR-0010). Lapses by itself.
+	CatchingUp() bool
 }
 
 // reconcileConfigAcrossPeers re-broadcasts the coordinator's config once a
@@ -1404,6 +1407,12 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 	if clusterCoordinator(members, h.failoverGrace()) != localID {
 		return
 	}
+	// The view was as stable as this before the daemon stood still, and is now as old as
+	// that. Acting on it took the addresses back from the nodes that had taken them over.
+	if h.server != nil && h.server.CatchingUp() {
+		h.logger.Debug("ACTIVE_CHECK: this node was away, deferring reconciliation until it has caught up")
+		return
+	}
 	if stable < viewStableCycles {
 		h.logger.Debug("ACTIVE_CHECK: cluster view still settling, deferring reconciliation",
 			"checksWithoutChange", stable)
@@ -1412,7 +1421,12 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 
 	deduped := h.resolveDuplicateAssignments(members)
 	redistributed := h.redistributeOrphanedIPs(members)
-	moved := h.rebalanceActiveActive(members)
+	// Placing takes some 4 seconds, and a node that is back by then can have the role again.
+	// Two that both move addresses undo each other's moves while they are being announced.
+	moved := false
+	if !redistributed || clusterCoordinator(members, h.failoverGrace()) == localID {
+		moved = h.rebalanceActiveActive(members)
+	}
 
 	// Broadcast so peers converge on the new assignments quickly.
 	if deduped || redistributed || moved {

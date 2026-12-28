@@ -63,8 +63,10 @@ type witnessFence struct {
 	lastAnswer time.Time
 	contested  *contested
 	// ruledOut is what a Ruling took from this node in active-active, held back
-	// from redistribution for as long as the hold-down lasts.
-	ruledOut []string
+	// from redistribution for as long as the hold-down lasts. That counts from keeperSeen,
+	// when the Witness last saw the peer that kept it up: one that is gone serves nothing.
+	ruledOut   []string
+	keeperSeen time.Time
 	// peerServing is what the Witness last said a peer this node cannot see is
 	// serving, in active-active.
 	peerServing map[string]bool
@@ -86,6 +88,13 @@ func (f *witnessFence) fence(at time.Time, ruledOut []string) {
 	f.fenced = true
 	f.lastAnswer = at
 	f.ruledOut = append([]string(nil), ruledOut...)
+	f.keeperSeen = at
+}
+
+func (f *witnessFence) keeperUp(at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keeperSeen = at
 }
 
 func (f *witnessFence) clear() {
@@ -207,6 +216,9 @@ func (s *Server) witnessWatch(ctx context.Context, localID, mode string) {
 	if mode == "active-active" {
 		serving := make(map[string]bool)
 		for _, v := range resp.GetPeers() {
+			if v.GetVisible() || v.GetRefused() {
+				s.witnessFence.keeperUp(now)
+			}
 			if v.GetVisible() && statusOf(v.GetClaim()) == membership.StatusActive {
 				for _, ip := range v.GetClaim().GetActiveIps() {
 					serving[ip] = true
@@ -222,7 +234,7 @@ func (s *Server) witnessWatch(ctx context.Context, localID, mode string) {
 			"contenders", against[0].GetContenders(), "addresses", len(addrs))
 		var err error
 		if mode == "active-active" {
-			err = s.releaseForRuling(ctx, localID, addrs)
+			err = s.releaseOwn(ctx, localID, addrs)
 		} else {
 			err = s.demoteForRuling(ctx, localID)
 		}
@@ -237,6 +249,12 @@ func (s *Server) witnessWatch(ctx context.Context, localID, mode string) {
 			s.clearContested()
 			return
 		}
+		// The keeper does so by itself only while it cannot see this node.
+		byKeeper := make(map[string][]string)
+		for _, r := range against {
+			byKeeper[r.GetKeeper()] = append(byKeeper[r.GetKeeper()], r.GetAddresses()...)
+		}
+		s.announceServed(byKeeper)
 		// In active-active the same report can rule this node out of the
 		// addresses it took and in on the ones it held all along -- each side
 		// took the other's groups -- so carry on to what it kept.
@@ -400,7 +418,7 @@ func (s *Server) WitnessHeldBack() map[string]bool {
 	for ip := range s.witnessFence.peerServing {
 		held[ip] = true
 	}
-	if s.witnessFence.fenced && now.Sub(s.witnessFence.lastAnswer) < holdDown {
+	if s.witnessFence.fenced && now.Sub(s.witnessFence.keeperSeen) < holdDown {
 		for _, ip := range s.witnessFence.ruledOut {
 			held[ip] = true
 		}
@@ -408,12 +426,12 @@ func (s *Server) WitnessHeldBack() map[string]bool {
 	return held
 }
 
-// releaseForRuling gives back exactly the addresses a Ruling took from this
-// node, and keeps serving the rest: in active-active the node ruled against
-// took the other's groups during the partition, and the Ruling returns those,
-// not what it held before. Brought down while still claimed, as MakePassive
+// releaseOwn gives back exactly the addresses named, which a Ruling took from this node
+// or another member serves now (away.go), and keeps serving the rest: in active-active
+// the node ruled against took the other's groups during the partition, and the Ruling
+// returns those, not what it held before. Brought down while still claimed, as MakePassive
 // does, then dropped from the claim, then verified against the interfaces.
-func (s *Server) releaseForRuling(ctx context.Context, localID string, addrs []string) error {
+func (s *Server) releaseOwn(ctx context.Context, localID string, addrs []string) error {
 	if s.releaseSelf != nil {
 		return s.releaseSelf(ctx, addrs)
 	}
