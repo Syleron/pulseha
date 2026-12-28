@@ -7341,15 +7341,12 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 		return &rpc.UpIpResponse{Success: false, Message: errLeaving.Error()}, nil
 	}
 	if req.OnlyHeld {
-		// Asked to announce, not to take anything on: see announceOnNode.
-		local := s.memberList.GetMemberByID(s.currentConfig().Pulse.LocalNode)
-		held := slices.DeleteFunc(slices.Clone(req.Ips), func(ip string) bool {
-			return local == nil || !holds(local.GetActiveIPs(), ip)
-		})
-		if len(held) == 0 {
+		// Asked to announce, not to take anything on: see announceOnNode. As the Coordinator
+		// this node does not move an address while it announces it.
+		if req = s.onlyHeld(req); req == nil {
 			return &rpc.UpIpResponse{Success: false, Message: "none of the addresses is up on this node any more"}, nil
 		}
-		req = &rpc.UpIpRequest{Iface: req.Iface, Ips: held}
+		defer s.away.announce(time.Now())()
 	}
 
 	// Ensure interface exists

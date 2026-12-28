@@ -28,9 +28,8 @@ const (
 	// awayAskTimeout bounds asking one member what it holds, the connection included.
 	awayAskTimeout = time.Second
 	// awayAnnounceLimit is how long a member is waited for that announces what this node
-	// has given up to it, and awayAnnounceTime how long an announcement goes on.
+	// has given up to it. An announcement goes on for some 4 seconds.
 	awayAnnounceLimit = 10 * time.Second
-	awayAnnounceTime  = 5 * time.Second
 )
 
 // awayGuard is whether this node has been out of the cluster: its daemon stood still, or
@@ -65,9 +64,6 @@ type awayGuard struct {
 	// and announceBy when the last of them is no longer waited for.
 	announcing int
 	announceBy time.Time
-	// ruledOutAt is when a Ruling last took addresses from this node. The keeper announces
-	// them again by itself.
-	ruledOutAt time.Time
 }
 
 // stoodStill is how much time passed between two moments by whichever clock says more. The
@@ -202,15 +198,7 @@ func (s *Server) CatchingUp() bool {
 func (g *awayGuard) beingAnnounced(now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.announcing > 0 && now.Before(g.announceBy) ||
-		!g.ruledOutAt.IsZero() && now.Sub(g.ruledOutAt) < awayAnnounceTime
-}
-
-// ruledOut notes that this node has released addresses because of a Ruling.
-func (g *awayGuard) ruledOut(now time.Time) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.ruledOutAt = now
+	return g.announcing > 0 && now.Before(g.announceBy)
 }
 
 // announce counts one more member as announcing, until the returned function is called.
@@ -303,6 +291,15 @@ func (s *Server) settleIfAway(now time.Time) {
 	}
 	g.asked = now
 
+	// Asking can take as long as the slowest member. An address moved here meanwhile is still
+	// in the answer of the one that had it, and is on nobody else any more.
+	mine, known := local.GetActiveIPs(), make(map[string][]string, len(others))
+	for id := range others {
+		if m := s.memberList.GetMemberByID(id); m != nil {
+			known[id] = m.GetActiveIPs()
+		}
+	}
+
 	// Asked whether or not a majority is in sight. The health checks can take several
 	// passes to see a member again, and an answer to this shows it sooner.
 	claims, unable := s.claimsOf(context.Background(), localID, token, others)
@@ -314,12 +311,14 @@ func (s *Server) settleIfAway(now time.Time) {
 		m.SetLastResponse(time.Now())
 		// What this node knows of the others is as old as its own list. Also from one that
 		// was away too: it has them up, and as the Coordinator this node would take an
-		// address that nobody seems to hold for a lost one.
-		if statusOf(c) == membership.StatusActive {
+		// address that nobody seems to hold for a lost one. Not what was recorded since it
+		// was asked: that is newer.
+		if statusOf(c) == membership.StatusActive && slices.Equal(m.GetActiveIPs(), known[c.GetNodeId()]) {
 			m.SetActiveIPs(c.GetActiveIps())
 		}
 	}
 	if len(claims)+unable+1 < majority {
+		g.heardAt = time.Time{}
 		return
 	}
 
@@ -329,11 +328,13 @@ func (s *Server) settleIfAway(now time.Time) {
 	heardFor := g.heardFor(now, gen)
 	done := heardFor >= min(max(awaySettling, 2*interval), failoverLimit) &&
 		len(claims)+unable == len(others)
-	if served := servedElsewhere(localID, away, local.GetActiveIPs(), claims, witnessID != ""); len(served) > 0 {
+	if served := servedElsewhere(localID, away, mine, claims, witnessID != ""); len(served) > 0 {
 		released := s.giveUp(localID, away, served, witnessID != "")
-		// Counted as announcing before this node counts as settled, so CatchingUp has no
-		// gap between.
-		s.announceServed(released)
+		if witnessID == "" { // witnessWatch does it otherwise
+			// Counted as announcing before this node counts as settled, so CatchingUp has
+			// no gap between.
+			s.announceServed(released)
+		}
 		done = done && countAddresses(released) == countAddresses(served)
 	}
 	if done || heardFor >= failoverLimit {
@@ -470,6 +471,20 @@ func bareAddress(ip string) string {
 		return addr.String()
 	}
 	return withoutMask(ip)
+}
+
+// onlyHeld is req with only the addresses this node has, or nil if there are none.
+func (s *Server) onlyHeld(req *rpc.UpIpRequest) *rpc.UpIpRequest {
+	local := s.memberList.GetMemberByID(s.currentConfig().Pulse.LocalNode)
+	if local == nil {
+		return nil
+	}
+	has := local.GetActiveIPs()
+	held := slices.DeleteFunc(slices.Clone(req.Ips), func(ip string) bool { return !holds(has, ip) })
+	if len(held) == 0 {
+		return nil
+	}
+	return &rpc.UpIpRequest{Iface: req.Iface, Ips: held}
 }
 
 // announceServed has each member announce the addresses this node has just given up to it.

@@ -28,12 +28,15 @@ another member serves.** In active-active only.
 - **It goes on asking, twice a second, until every member has answered and 2 seconds have passed**, and
   no longer than `fo_limit`. The member that does not answer may be the one that took over. And one that
   last asked while this node was away can begin its takeover just after it has said that it holds
-  nothing. Members on a build that cannot answer are not waited for.
+  nothing. Members on a build that cannot answer are not waited for. Losing the majority again starts
+  the wait again.
+- **It gives up only what it had up before it asked.** Asking takes as long as the slowest member, and
+  the Coordinator can move an address here meanwhile. The one that had it said so before it let go.
 - **Of two that hold the same address, the one that was further away gives it up**: paused, then cut
   off, then neither. At the same distance the lower id keeps it, whom the Coordinator would have left it
   with. Each says in its answer how it was away, so both sides come to the same result.
 - **With a Witness, only the Witness decides** (ADR-0008). The node that was away asks it, and releases
-  what it is ruled out of. The other node asks it too, and two that decide by different rules can both
+  what it is ruled out of, and has the keeper announce it. The other node asks it too, and two that decide by different rules can both
   let go. A node that was paused is not the keeper while another contender was not: the Witness looks
   once a tick, so its history can still name the paused one after the takeover.
 - **A node that is stopping or leaving claims nothing.** It lets its addresses go one by one and still
@@ -78,10 +81,16 @@ releasing for, as a planned hand-over does, and the node taking over guards its 
   only the daemon hangs does.
 - **After a cut, up to a second is left**, because a connection that was being tried when the network
   came back can take that long.
+- **Up to about a second is left if another member is frozen or dead at the same time**, because its
+  answer is waited for.
 - **Up to half a second is left if the takeover begins just as the node is back**: it finds it the next
   time it asks.
 - **With a Witness that does not answer**, or that rules for the node that was away while the other does
   not ask it, the Coordinator settles it after `fo_limit`, as before.
+- **An address that a Ruling took is held back only while the Witness sees the keeper.** It was held
+  back for good if the keeper died, whether or not anybody had been away.
+- **A keeper that dies, or fails to bring the address up, just after this node gave way** leaves it
+  nowhere until the Coordinator places it again, as after any failure.
 - **An address that cannot be released does not keep the others up**, and is tried until `fo_limit`.
 - **A false alarm costs one question to each member.** A clock that is set forward or a very busy
   machine looks like a pause. If no address is held twice, nothing is released.

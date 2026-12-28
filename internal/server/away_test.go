@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -383,6 +384,9 @@ func TestANodeThatJustPausedDoesNotReportWhatItHeld(t *testing.T) {
 	a.away.mu.Lock()
 	a.away.paused, a.away.pausedAt = true, time.Now()
 	a.away.mu.Unlock()
+	if !a.CatchingUp() {
+		t.Error("not catching up right after a pause")
+	}
 	if err := a.BroadcastClusterState(states, 5, "a", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -572,6 +576,8 @@ func newRuledPair(t *testing.T, x string) (a, b, w *Server) {
 	}
 	setVoterAddress(t, a, "b", serveVoter(t, b))
 	setVoterAddress(t, b, "a", serveVoter(t, a))
+	a.config.Groups = map[string][]string{"web": {x}}
+	a.config.Nodes["b"].IPGroups = map[string][]string{"eth7": {"web"}}
 	a.memberList.GetMemberByID("b").SetStatus(membership.StatusUnknown)
 	b.memberList.GetMemberByID("a").SetStatus(membership.StatusUnknown)
 	makeAway(a, awayPaused)
@@ -608,10 +614,6 @@ func TestWithAWitnessOnlyTheWitnessDecides(t *testing.T) {
 				}
 				if onA, onB := heldBy(a, "a"), heldBy(b, "b"); len(onA) != 0 || len(onB) != 1 {
 					t.Errorf("a holds %v and b %v; want it on b, which did not stand still", onA, onB)
-				}
-				// b announces it again by itself once a has let go.
-				if !a.CatchingUp() || a.away.beingAnnounced(time.Now().Add(awayAnnounceTime)) {
-					t.Error("a does not wait, as the Coordinator, while b announces the address")
 				}
 			})
 		}
@@ -886,5 +888,130 @@ func TestWhatACutOffMemberHoldsIsNotTakenForLost(t *testing.T) {
 	a.settleIfAway(time.Now())
 	if got := heldBy(a, "b"); !slices.Equal(got, []string{x, y}) {
 		t.Errorf("a has b holding %v; want both", got)
+	}
+}
+
+// silentAddress accepts connections and says nothing, as a frozen daemon does.
+func silentAddress(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().String()
+}
+
+// While this node waits for a member that does not answer, the Coordinator can move an address
+// here. The one that had it said so before it let go, and nobody else has it now.
+func TestAnAddressMovedHereWhileAskingIsKept(t *testing.T) {
+	const x, y = "10.0.0.1/24", "10.0.0.2/24"
+	for _, away := range []rpc.AwayEnum{awayPaused, awayCutOff} {
+		servers := newAwayCluster(t, map[string][]string{"a": nil, "b": {x, y}, "c": nil})
+		a, b := servers["a"], servers["b"]
+		setVoterAddress(t, a, "c", silentAddress(t))
+		makeAway(a, away)
+		done := make(chan struct{})
+		go func() { defer close(done); a.settleIfAway(time.Now()) }()
+		time.Sleep(300 * time.Millisecond) // b has answered
+		b.recordVerifiedIPs("b", []string{x}, false)
+		a.recordVerifiedIPs("a", []string{x}, true)
+		a.recordVerifiedIPs("b", []string{x}, false)
+		a.recordVerifiedIPs("b", []string{y}, true)
+		<-done
+		if got := heldBy(a, "a"); !slices.Equal(got, []string{x}) {
+			t.Errorf("%v: a holds %v; want what was moved here", away, got)
+		}
+		if got := heldBy(a, "b"); !slices.Equal(got, []string{y}) {
+			t.Errorf("%v: a has b holding %v; want what was recorded since b answered", away, got)
+		}
+	}
+}
+
+// A link that comes and goes: what was heard before it went says nothing about now.
+func TestLosingTheMajorityAgainStartsTheWaitAgain(t *testing.T) {
+	const x = "10.0.0.1/24"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}, "c": nil})["a"]
+	c := a.config.Nodes["c"].Port
+	a.config.Nodes["b"].Port = "1" // it took over, and is not heard in time
+	makeAway(a, awayCutOff)
+	now := time.Now()
+	a.settleIfAway(now)
+	a.config.Nodes["c"].Port = "1"
+	a.settleIfAway(now.Add(3 * time.Second))
+	a.config.Nodes["c"].Port = c
+	now = now.Add(20 * time.Second)
+	if a.settleIfAway(now); a.away.now(now) != awayCutOff {
+		t.Error("settled on the first answer after the majority was back")
+	}
+}
+
+// The loop on the Witness's tick can be told of the Ruling before settling is. Then settling
+// finds nothing to give up, and the keeper need not know that there was a Ruling at all.
+func TestTheKeeperAnnouncesWhicheverWayTheRulingCame(t *testing.T) {
+	const x = "10.0.0.1/32"
+	for _, first := range []string{"the loop", "settling"} {
+		a, _, _ := newRuledPair(t, x)
+		peer := &keeperPeer{up: make(chan *rpc.UpIpRequest, 4),
+			claim: &rpc.MemberClaim{NodeId: "b", Status: rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, ActiveIps: []string{x}}}
+		setVoterAddress(t, a, "b", serveVoter(t, peer))
+		if first == "the loop" {
+			a.witnessLoopTick()
+		}
+		settleNow(a, time.Now())
+		if len(heldBy(a, "a")) != 0 {
+			t.Fatalf("%s: not released", first)
+		}
+		select {
+		case req := <-peer.up:
+			if !slices.Equal(req.Ips, []string{x}) || !req.OnlyHeld {
+				t.Errorf("%s: asked for %v, only what is up %v", first, req.Ips, req.OnlyHeld)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: b was not asked to announce", first)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if len(peer.up) != 0 {
+			t.Errorf("%s: asked twice", first)
+		}
+	}
+}
+
+// What a Ruling took from this node is held back for the peer that kept it. Once that is
+// gone it serves nothing, and the address was held back for good.
+func TestAnAddressIsNotHeldBackForAKeeperThatIsGone(t *testing.T) {
+	const x = "10.0.0.1/32"
+	a, b, _ := newRuledPair(t, x)
+	a.witnessLoopTick()
+	if len(heldBy(a, "a")) != 0 || !a.WitnessHeldBack()[x] {
+		t.Fatal("not ruled out")
+	}
+	age := func() {
+		a.witnessFence.mu.Lock()
+		defer a.witnessFence.mu.Unlock()
+		a.witnessFence.keeperSeen = time.Now().Add(-time.Minute)
+	}
+	age()
+	a.setPeerServing(nil)
+	a.memberList.GetMemberByID("b").SetStatus(membership.StatusUnknown)
+	a.witnessLoopTick()
+	a.setPeerServing(nil) // held back for that as well, which is not what is tested
+	if !a.WitnessHeldBack()[x] {
+		t.Error("not held back although the Witness sees b")
+	}
+	age()
+	b.stopWitnessListener()
+	a.witnessLoopTick()
+	if a.WitnessHeldBack()[x] {
+		t.Error("still held back with b gone")
+	}
+}
+
+func TestOnlyWhatThisNodeHasIsAnnounced(t *testing.T) {
+	const x, y = "10.0.0.1/32", "10.0.0.2/32"
+	a := newAwayCluster(t, map[string][]string{"a": {x}, "b": nil})["a"]
+	got := a.onlyHeld(&rpc.UpIpRequest{Iface: "eth7", Ips: []string{x, y}, OnlyHeld: true})
+	if got == nil || got.Iface != "eth7" || !slices.Equal(got.Ips, []string{x}) {
+		t.Errorf("announces %v; want only %s on eth7", got, x)
 	}
 }
