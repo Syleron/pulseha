@@ -1421,7 +1421,12 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 
 	deduped := h.resolveDuplicateAssignments(members)
 	redistributed := h.redistributeOrphanedIPs(members)
-	moved := h.rebalanceActiveActive(members)
+	// Placing takes some 4 seconds, and a node that is back by then can have the role again.
+	// Two that both move addresses undo each other's moves while they are being announced.
+	moved := false
+	if !redistributed || clusterCoordinator(members, h.failoverGrace()) == localID {
+		moved = h.rebalanceActiveActive(members)
+	}
 
 	// Broadcast so peers converge on the new assignments quickly.
 	if deduped || redistributed || moved {

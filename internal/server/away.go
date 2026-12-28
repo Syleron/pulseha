@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,15 +13,24 @@ import (
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/pulselock"
 	"github.com/syleron/pulseha/rpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
 	// awayBeat is how often the daemon notes that it is running.
 	awayBeat = 250 * time.Millisecond
-	// awayRetry is how long to wait before asking again when too few members answered.
-	awayRetry = time.Second
+	// awayRetry is how long to wait before asking again.
+	awayRetry = 500 * time.Millisecond
+	// awaySettling is the least time a node goes on asking once it is back. A member that
+	// last asked while this node was away can still begin to take its addresses over.
+	awaySettling = 2 * time.Second
 	// awayAskTimeout bounds asking one member what it holds, the connection included.
 	awayAskTimeout = time.Second
+	// awayAnnounceLimit is how long a member is waited for that announces what this node
+	// has given up to it, and awayAnnounceTime how long an announcement goes on.
+	awayAnnounceLimit = 10 * time.Second
+	awayAnnounceTime  = 5 * time.Second
 )
 
 // awayGuard is whether this node has been out of the cluster: its daemon stood still, or
@@ -45,10 +56,18 @@ type awayGuard struct {
 	stopCh   chan struct{}
 	over     bool
 	settling atomic.Bool
-	// asked is when settling was last tried. Used only by the one that is settling.
-	asked time.Time
-	// announcing is how many members are announcing what this node has given up to them.
-	announcing atomic.Int32
+	// asked is when settling was last tried, and heardAt when a majority first answered,
+	// for the pause heardGen. Used only by the one that is settling.
+	asked    time.Time
+	heardAt  time.Time
+	heardGen uint64
+	// announcing is how many members are announcing what this node has given up to them,
+	// and announceBy when the last of them is no longer waited for.
+	announcing int
+	announceBy time.Time
+	// ruledOutAt is when a Ruling last took addresses from this node. The keeper announces
+	// them again by itself.
+	ruledOutAt time.Time
 }
 
 // stoodStill is how much time passed between two moments by whichever clock says more. The
@@ -117,9 +136,19 @@ func (g *awayGuard) settled(gen uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.cutOff = false
+	g.heardAt = time.Time{}
 	if g.gen == gen {
 		g.paused = false
 	}
+}
+
+// heardFor is how long a majority has been answering, counted from the first call after this
+// node was away.
+func (g *awayGuard) heardFor(now time.Time, gen uint64) time.Duration {
+	if g.heardAt.IsZero() || g.heardGen != gen {
+		g.heardAt, g.heardGen = now, gen
+	}
+	return now.Sub(g.heardAt)
 }
 
 // start runs the beat, and settle beside it, until stop. The beat does nothing that can
@@ -163,10 +192,38 @@ func (g *awayGuard) stop() {
 
 // CatchingUp reports whether this node has yet to learn what changed while its daemon stood
 // still, or has just given addresses up and the members that serve them are still announcing.
-// An announcement goes on for some 4 seconds. An address moved during it is announced from
-// two nodes at once, and clients lost it for as long.
+// An address moved during that is announced from two nodes at once, and clients lost it for
+// as long. Lapses by itself either way.
 func (s *Server) CatchingUp() bool {
-	return s.away.announcing.Load() > 0 || s.away.justPaused(time.Now())
+	now := time.Now()
+	return s.away.beingAnnounced(now) || s.away.justPaused(now)
+}
+
+func (g *awayGuard) beingAnnounced(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.announcing > 0 && now.Before(g.announceBy) ||
+		!g.ruledOutAt.IsZero() && now.Sub(g.ruledOutAt) < awayAnnounceTime
+}
+
+// ruledOut notes that this node has released addresses because of a Ruling.
+func (g *awayGuard) ruledOut(now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.ruledOutAt = now
+}
+
+// announce counts one more member as announcing, until the returned function is called.
+func (g *awayGuard) announce(now time.Time) (done func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.announcing++
+	g.announceBy = now.Add(awayAnnounceLimit)
+	return func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.announcing--
+	}
 }
 
 // justPaused reports whether this daemon stood still and has not yet asked the others what
@@ -193,6 +250,7 @@ func (s *Server) settleIfAway(now time.Time) {
 	token := cfg.Pulse.ClusterToken
 	activeActive := cfg.Pulse.Mode == "active-active"
 	failoverLimit := time.Duration(cfg.Pulse.FailOverLimit) * time.Millisecond
+	interval := time.Duration(cfg.Pulse.HealthCheckInterval) * time.Millisecond
 	witnessID, _ := configuredWitness(cfg.Nodes)
 	members := votingMembers(cfg)
 	others := make(map[string]config.Node, len(members))
@@ -209,10 +267,15 @@ func (s *Server) settleIfAway(now time.Time) {
 		return
 	}
 	majority := len(members)/2 + 1
+	silentFor := failoverLimit
+	if interval >= failoverLimit {
+		// Members are heard once an interval, so between two checks nobody has been.
+		silentFor += interval
+	}
 	heard := 1
 	for id := range others {
 		if m := s.memberList.GetMemberByID(id); m != nil {
-			if last := m.GetHealthStatus().LastResponse; !last.IsZero() && now.Sub(last) <= failoverLimit {
+			if last := m.GetHealthStatus().LastResponse; !last.IsZero() && now.Sub(last) <= silentFor {
 				heard++
 			}
 		}
@@ -242,48 +305,97 @@ func (s *Server) settleIfAway(now time.Time) {
 
 	// Asked whether or not a majority is in sight. The health checks can take several
 	// passes to see a member again, and an answer to this shows it sooner.
-	claims := s.claimsOf(context.Background(), localID, token, others)
+	claims, unable := s.claimsOf(context.Background(), localID, token, others)
 	for _, c := range claims {
 		m := s.memberList.GetMemberByID(c.GetNodeId())
 		if m == nil {
 			continue
 		}
 		m.SetLastResponse(time.Now())
-		// What this node knows of the others is as old as its own list.
-		if c.GetAway() == rpc.AwayEnum_AWAY_NO && statusOf(c) == membership.StatusActive {
+		// What this node knows of the others is as old as its own list. Also from one that
+		// was away too: it has them up, and as the Coordinator this node would take an
+		// address that nobody seems to hold for a lost one.
+		if statusOf(c) == membership.StatusActive {
 			m.SetActiveIPs(c.GetActiveIps())
 		}
 	}
-	if len(claims)+1 < majority {
+	if len(claims)+unable+1 < majority {
 		return
 	}
-	served := servedElsewhere(localID, away, local.GetActiveIPs(), claims, witnessID != "")
-	if len(served) > 0 {
-		var release []string
-		for _, ips := range served {
-			release = append(release, ips...)
-		}
-		s.logger.Warn("AWAY: other members took over addresses while this node was away; releasing them",
-			"was", away, "count", len(release), "addresses", release)
-		if err := s.releaseOwn(context.Background(), localID, release); err != nil {
-			s.logger.Error("AWAY: could not release addresses another member serves; trying again", "error", err)
-			return
-		}
+
+	// A member that did not answer may be the one that took over. And what could not be
+	// given up yet can be a moment later. Neither is waited for longer than the others
+	// would wait for this node.
+	heardFor := g.heardFor(now, gen)
+	done := heardFor >= min(max(awaySettling, 2*interval), failoverLimit) &&
+		len(claims)+unable == len(others)
+	if served := servedElsewhere(localID, away, local.GetActiveIPs(), claims, witnessID != ""); len(served) > 0 {
+		released := s.giveUp(localID, away, served, witnessID != "")
+		// Counted as announcing before this node counts as settled, so CatchingUp has no
+		// gap between.
+		s.announceServed(released)
+		done = done && countAddresses(released) == countAddresses(served)
 	}
-	// Counted as announcing before it counts as settled, so CatchingUp has no gap between.
-	s.announceServed(served)
-	g.settled(gen)
+	if done || heardFor >= failoverLimit {
+		g.settled(gen)
+	}
 }
 
-// claimsOf asks each member what it holds, all at once, and returns the answers that came.
+// giveUp releases the addresses other members serve, by member, and returns the ones that
+// are released.
+//
+// With a Witness nothing is released that it has not ruled on. The node that holds the
+// address too asks it as well, and may be giving the address up at this moment because of a
+// Ruling: two that decide, by different rules, can both let go.
+func (s *Server) giveUp(localID string, away rpc.AwayEnum, served map[string][]string, witness bool) map[string][]string {
+	s.logger.Warn("AWAY: other members serve addresses this node has up; it was away",
+		"was", away, "served", served, "witnessDecides", witness)
+	if witness {
+		s.witnessWatch(context.Background(), localID, "active-active")
+	} else {
+		for _, ips := range served {
+			if s.releaseOwn(context.Background(), localID, ips) == nil {
+				continue
+			}
+			// One that cannot be released must not keep the rest up.
+			for _, ip := range ips {
+				if err := s.releaseOwn(context.Background(), localID, []string{ip}); err != nil {
+					s.logger.Error("AWAY: could not release an address another member serves", "address", ip, "error", err)
+				}
+			}
+		}
+	}
+	local := s.memberList.GetMemberByID(localID)
+	if local == nil {
+		return nil
+	}
+	released := make(map[string][]string, len(served))
+	for id, ips := range served {
+		for _, ip := range ips {
+			if !holds(local.GetActiveIPs(), ip) {
+				released[id] = append(released[id], ip)
+			}
+		}
+	}
+	return released
+}
+
+func countAddresses(byMember map[string][]string) (n int) {
+	for _, ips := range byMember {
+		n += len(ips)
+	}
+	return n
+}
+
+// claimsOf asks each member what it holds, all at once. It returns the answers that came,
+// and how many members are on a build that cannot say: waiting for those is no use.
 //
 // On a connection of its own: the pooled one may have been made before this node was cut
 // off, and can wait a long time before it tries the member again.
-func (s *Server) claimsOf(ctx context.Context, localID, token string, members map[string]config.Node) []*rpc.MemberClaim {
+func (s *Server) claimsOf(ctx context.Context, localID, token string, members map[string]config.Node) (claims []*rpc.MemberClaim, unable int) {
 	var (
-		mu     pulselock.Mutex
-		wg     sync.WaitGroup
-		claims []*rpc.MemberClaim
+		mu pulselock.Mutex
+		wg sync.WaitGroup
 	)
 	ctx, cancel := context.WithTimeout(ctx, awayAskTimeout)
 	defer cancel()
@@ -300,27 +412,30 @@ func (s *Server) claimsOf(ctx context.Context, localID, token string, members ma
 				return
 			}
 			resp, err := c.Server().WitnessReport(ctx, &rpc.WitnessReportRequest{NodeId: localID, ClusterToken: token})
-			if err != nil || !resp.GetSuccess() || resp.GetSelf().GetNodeId() != id {
-				s.logger.Debug("AWAY: a member did not say what it holds", "node", id,
-					"message", resp.GetMessage(), "error", err)
-				return
-			}
 			mu.Lock()
 			defer mu.Unlock()
-			claims = append(claims, resp.GetSelf())
+			switch {
+			case status.Code(err) == codes.Unimplemented:
+				unable++
+			case err != nil || !resp.GetSuccess() || resp.GetSelf().GetNodeId() != id:
+				s.logger.Debug("AWAY: a member did not say what it holds", "node", id,
+					"message", resp.GetMessage(), "error", err)
+			default:
+				claims = append(claims, resp.GetSelf())
+			}
 		}(id, node)
 	}
 	wg.Wait()
-	return claims
+	return claims, unable
 }
 
-// servedElsewhere is which of mine this node has to give up, by the member that serves
-// each now.
+// servedElsewhere is which of mine another member serves as well and this node has to give
+// up, by that member. With a Witness it is all of them, for the Witness to rule on.
 func servedElsewhere(localID string, away rpc.AwayEnum, mine []string, claims []*rpc.MemberClaim, witness bool) map[string][]string {
 	served := make(map[string][]string)
 	for _, ip := range mine {
 		for _, c := range claims {
-			if statusOf(c) != membership.StatusActive || !givesWay(localID, away, c, witness) {
+			if statusOf(c) != membership.StatusActive || !witness && !givesWay(localID, away, c) {
 				continue
 			}
 			if holds(c.GetActiveIps(), ip) {
@@ -337,25 +452,24 @@ func servedElsewhere(localID string, away rpc.AwayEnum, mine []string, claims []
 //
 // Two nodes that lost each other were both cut off, and neither can say who should have the
 // address. Then the lower id keeps it, which is whom the Coordinator would have left it
-// with. Unless there is a Witness: that saw who held it, and rules (ADR-0008). Its ruling can
-// go against either, so a node that was only cut off leaves the matter to it.
-func givesWay(localID string, away rpc.AwayEnum, claim *rpc.MemberClaim, witness bool) bool {
-	if witness && away == rpc.AwayEnum_AWAY_CUT_OFF {
-		return false
-	}
+// with.
+func givesWay(localID string, away rpc.AwayEnum, claim *rpc.MemberClaim) bool {
 	if away != claim.GetAway() {
 		return away > claim.GetAway()
 	}
 	return localID > claim.GetNodeId()
 }
 
+// holds reports whether ip is one of ips, however either is written.
 func holds(ips []string, ip string) bool {
-	for _, held := range ips {
-		if withoutMask(held) == withoutMask(ip) {
-			return true
-		}
+	return slices.ContainsFunc(ips, func(held string) bool { return bareAddress(held) == bareAddress(ip) })
+}
+
+func bareAddress(ip string) string {
+	if addr, err := netip.ParseAddr(withoutMask(ip)); err == nil {
+		return addr.String()
 	}
-	return false
+	return withoutMask(ip)
 }
 
 // announceServed has each member announce the addresses this node has just given up to it.
@@ -364,20 +478,50 @@ func holds(ips []string, ip string) bool {
 func (s *Server) announceServed(served map[string][]string) {
 	cfg := s.currentConfig()
 	for id, ips := range served {
+		ips, err := canonicalTransferIPs(ips)
+		if err != nil {
+			s.logger.Warn("AWAY: cannot have the released addresses announced", "node", id, "error", err)
+			continue
+		}
 		plan, err := planIPTransfer(cfg, id, ips)
 		if err != nil {
 			s.logger.Warn("AWAY: cannot tell where a member serves the released addresses", "node", id, "error", err)
 			continue
 		}
 		for iface, ips := range plan {
-			s.away.announcing.Add(1)
+			done := s.away.announce(time.Now())
 			go func() {
-				defer s.away.announcing.Add(-1)
-				// Bringing up an address that is up already only announces it.
-				if err := s.bringIPsOnNodeUp(id, iface, ips); err != nil {
-					s.logger.Warn("AWAY: a member did not announce the addresses it took over", "node", id, "error", err)
+				defer done()
+				if err := s.announceOnNode(cfg, id, iface, ips); err != nil {
+					s.logger.Warn("AWAY: a member did not announce all the addresses it took over", "node", id, "error", err)
 				}
 			}()
 		}
 	}
+}
+
+// announceOnNode has a member announce the addresses that are up on it. Bringing up an
+// address that is up already only announces it; one the member has given to another since is
+// left alone, unless its build is too old to look.
+func (s *Server) announceOnNode(cfg *config.Config, nodeID, iface string, ips []string) error {
+	node := cfg.Nodes[nodeID]
+	if node == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), bringUpTimeoutFor(len(ips)))
+	defer cancel()
+	c, err := client.New()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if err := s.dialPeer(c, node.IP, node.Port); err != nil {
+		return err
+	}
+	resp, err := c.Server().BringUpIP(ctx, &rpc.UpIpRequest{Iface: iface, Ips: ips, OnlyHeld: true})
+	if err != nil {
+		return err
+	}
+	_, err = validatedIPResult(ips, resp.GetSuccess(), resp.GetVerificationVersion(), resp.GetVerifiedIps(), resp.GetFailedIps(), resp.GetMessage())
+	return err
 }

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"time"
 
@@ -154,10 +155,15 @@ func (h *witnessHistory) snapshot() (string, map[string]string) {
 // The keeper is the historical holder when that holder is among the contenders,
 // and the lowest node ID otherwise -- which is only the case when the Witness has
 // no observation to go on, as after its own restart in the middle of a partition.
+//
+// Active-active: a contender whose daemon stood still is not the keeper while another did
+// not. The Witness looks once a tick, so its history can still name the one that stood still
+// after the other has taken over.
 func computeRulings(mode string, claims []*rpc.MemberClaim, elected string, holders map[string]string) []*rpc.Ruling {
 	if mode == "active-active" {
-		claimants := make(map[string][]string)
+		claimants, paused := make(map[string][]string), make(map[string]bool)
 		for _, c := range claims {
+			paused[c.GetNodeId()] = c.GetAway() == rpc.AwayEnum_AWAY_PAUSED
 			if statusOf(c) != membership.StatusActive {
 				continue
 			}
@@ -174,8 +180,12 @@ func computeRulings(mode string, claims []*rpc.MemberClaim, elected string, hold
 				continue
 			}
 			sort.Strings(ids)
-			keeper := ids[0]
-			if h := holders[ip]; contains(ids, h) {
+			able := ids
+			if up := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return paused[id] }); len(up) > 0 {
+				able = up
+			}
+			keeper := able[0]
+			if h := holders[ip]; contains(able, h) {
 				keeper = h
 			}
 			k := key{keeper, joinIDs(ids)}

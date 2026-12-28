@@ -313,6 +313,9 @@ message MakePassiveResponse {
 message UpIpRequest {
     string iface = 1;
     repeated string ips = 2;
+    // Only the addresses the node has up already, which are announced again. The rest
+    // are left alone. An older build ignores this and brings all of them up.
+    bool only_held = 3;
 }
 
 message UpIpResponse {

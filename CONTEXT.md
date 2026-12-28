@@ -113,7 +113,7 @@ vocabulary with no PulseHA status behind them
 **Away**:
 A member that has been out of the cluster and has not yet settled what it still holds with the
 others: its daemon stood still (*paused*), or it could not reach a majority (*cut off*). Known by
-the member about itself, and ends once it has asked them. A condition, not a status: the others
+the member about itself, and ends once they have answered. A condition, not a status: the others
 see the same member as Unknown.
 See [ADR-0010](./docs/adr/0010-a-node-that-was-away-gives-way.md).
 _Avoid_: stale, frozen, thawed, rejoined, returning — "rejoined" in particular is a node that left

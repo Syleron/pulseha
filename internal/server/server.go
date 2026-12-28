@@ -411,6 +411,8 @@ type Server struct {
 	leftAs atomic.Pointer[string]
 	// dropping is set while leaveCluster runs.
 	dropping atomic.Bool
+	// stopping is set once Stop has begun.
+	stopping atomic.Bool
 
 	// configRepairs is the same bound for the repair pulls startConfigRepair
 	// spawns. A repair outlives a short test easily -- it makes a gRPC round trip
@@ -853,6 +855,7 @@ func (s *Server) startHealthChecker(cfg *config.Config) {
 // Stop gracefully shuts down the server
 func (s *Server) Stop() {
 	s.logger.Info("Stopping PulseHA server")
+	s.stopping.Store(true)
 
 	// Before the teardown below starts mutating state we no longer want to
 	// propagate, and so an in-flight retry loop cannot outlive the server.
@@ -2262,6 +2265,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				dResp, dErr := s.MakePassive(dCtx, &rpc.MakePassiveRequest{NodeId: id, HandoffTo: targetNodeID})
 				dCancel()
 				if dErr == nil && dResp != nil && dResp.Success {
+					releasedOnRequest = true
 					continue
 				}
 				if dErr == nil {
@@ -7335,6 +7339,17 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	s.logger.Infof("RPC BringUpIP on iface %s for %d IP(s)", req.Iface, len(req.Ips))
 	if s.dropping.Load() {
 		return &rpc.UpIpResponse{Success: false, Message: errLeaving.Error()}, nil
+	}
+	if req.OnlyHeld {
+		// Asked to announce, not to take anything on: see announceOnNode.
+		local := s.memberList.GetMemberByID(s.currentConfig().Pulse.LocalNode)
+		held := slices.DeleteFunc(slices.Clone(req.Ips), func(ip string) bool {
+			return local == nil || !holds(local.GetActiveIPs(), ip)
+		})
+		if len(held) == 0 {
+			return &rpc.UpIpResponse{Success: false, Message: "none of the addresses is up on this node any more"}, nil
+		}
+		req = &rpc.UpIpRequest{Iface: req.Iface, Ips: held}
 	}
 
 	// Ensure interface exists

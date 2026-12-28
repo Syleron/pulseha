@@ -23,19 +23,31 @@ another member serves.** In active-active only.
   no majority for `fo_limit`.
 - **It asks all members at once, on new connections**, with `WitnessReport`, which every member
   answers. A pooled connection can take seconds to notice that the network is back.
-- **It needs answers from a majority.** With fewer it keeps what it has and asks again a second later:
+- **It needs answers from a majority.** With fewer it keeps what it has and asks again:
   nothing then says that anybody took over, and an address must not end up nowhere.
+- **It goes on asking, twice a second, until every member has answered and 2 seconds have passed**, and
+  no longer than `fo_limit`. The member that does not answer may be the one that took over. And one that
+  last asked while this node was away can begin its takeover just after it has said that it holds
+  nothing. Members on a build that cannot answer are not waited for.
 - **Of two that hold the same address, the one that was further away gives it up**: paused, then cut
   off, then neither. At the same distance the lower id keeps it, whom the Coordinator would have left it
   with. Each says in its answer how it was away, so both sides come to the same result.
-- **With a Witness, a node that was only cut off leaves the matter to it.** The Witness saw who held
-  the address, and its Ruling can go against either (ADR-0008). A paused node still gives way.
+- **With a Witness, only the Witness decides** (ADR-0008). The node that was away asks it, and releases
+  what it is ruled out of. The other node asks it too, and two that decide by different rules can both
+  let go. A node that was paused is not the keeper while another contender was not: the Witness looks
+  once a tick, so its history can still name the paused one after the takeover.
+- **A node that is stopping or leaving claims nothing.** It lets its addresses go one by one and still
+  answers meanwhile, so another would give way to it.
 - **The member that keeps an address announces it once more** after the other has let go. The segment
   may have learned the address from the node that came back.
 - **Until it has settled, a node does not say what it holds** in its state broadcasts, and does nothing
   as Coordinator. What it knows is as old as the pause. That lasts at most `fo_limit` if nobody
   answers. It also waits as Coordinator while those announcements go on, some 4 seconds: an
-  address moved then is announced from two nodes at once, and clients lost it for as long.
+  address moved then is announced from two nodes at once, and clients lost it for as long. For the
+  same reason a node that stood in as Coordinator does not rebalance after a placement if the one
+  before it is back.
+- **The announcement is asked for as "what you have up"** (`only_held`), so it cannot bring an address
+  up again that has moved on since.
 
 In active-passive two Actives are still for the Coordinator. One gap there is closed with this: the
 node that takes over keeps asking the old Active to release, and the first request a woken node reads
@@ -44,6 +56,11 @@ releasing for, as a planned hand-over does, and the node taking over guards its 
 
 ## Considered options
 
+- **A paused node gives way by its own rule even with a Witness.** This was the first version. The
+  Witness had not yet seen the takeover and ruled for the paused node, the other released, and so did
+  the paused one: the address was up nowhere.
+- **One answer from each member, and done.** Also the first version. A takeover that began a
+  moment later went unseen, and clients lost the address for up to 7.8 seconds.
 - **The Coordinator removes the second copy at once.** It would then also remove an address that a
   node has just been given, whenever its own view is a moment behind. The wait for a steady view is
   there for that.
@@ -59,10 +76,17 @@ releasing for, as a planned hand-over does, and the node taking over guards its 
 - **While a node is frozen or cut off its addresses are still up on it.** This ADR is about what
   happens once it runs again. A machine that is frozen as a whole answers no ARP; one where
   only the daemon hangs does.
-- **After a cut, up to a second is left**, because the node asks once a second while it is cut off.
+- **After a cut, up to a second is left**, because a connection that was being tried when the network
+  came back can take that long.
+- **Up to half a second is left if the takeover begins just as the node is back**: it finds it the next
+  time it asks.
+- **With a Witness that does not answer**, or that rules for the node that was away while the other does
+  not ask it, the Coordinator settles it after `fo_limit`, as before.
+- **An address that cannot be released does not keep the others up**, and is tried until `fo_limit`.
 - **A false alarm costs one question to each member.** A clock that is set forward or a very busy
   machine looks like a pause. If no address is held twice, nothing is released.
 - **Mixed versions.** The build of the node that was away decides. An older one goes on as before. An
   older member answers without saying whether it was away, which reads as not away, so the newer
-  one gives way, and the older one never does by itself. A member too old to know `WitnessReport` does
-  not count towards the majority.
+  one gives way, and the older one never does by itself. A member too old to know `WitnessReport`, as
+  4.3.4 is, cannot say what it holds: what it took over is settled by the Coordinator, as before. An
+  older Witness can rule for a node that was paused; that holds, and the other lets go.

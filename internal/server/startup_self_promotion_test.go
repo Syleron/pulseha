@@ -210,13 +210,20 @@ func TestAPromotionThatStillStandsBroadcastsItsFinalState(t *testing.T) {
 // every address on both nodes. The release says whom it is for, and the node taking over
 // does not let the other's view of it undo the promotion.
 func TestAReleaseByANodeThatWokeUpIsAHandoff(t *testing.T) {
-	s, peer := newSelfPromotionServer(t, rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE)
+	t.Run("it reads Passive", func(t *testing.T) { releaseIsAHandoff(t, rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE, false) })
+	t.Run("it is Active, and the promotion forced", func(t *testing.T) {
+		releaseIsAHandoff(t, rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, true)
+	})
+}
+
+func releaseIsAHandoff(t *testing.T, role rpc.MemberStatusEnum, force bool) {
+	s, peer := newSelfPromotionServer(t, role)
 	during, receiving := "", false
 	s.afterPromotionTransfer = func() {
 		during, receiving = s.HandoffInProgress(), s.receivingHandoff(selfPromoteLocal)
 	}
 
-	s.performPromotionAsync(selfPromoteLocal, nil, false)
+	s.performPromotionAsync(selfPromoteLocal, nil, force)
 
 	peer.mu.Lock()
 	defer peer.mu.Unlock()

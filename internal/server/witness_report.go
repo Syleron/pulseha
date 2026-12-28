@@ -76,7 +76,9 @@ func witnessPeerBudget(ctx context.Context, now time.Time) time.Duration {
 func (s *Server) ownClaim(localID string) *rpc.MemberClaim {
 	epoch, elected := s.reportedConvergence()
 	out := &rpc.MemberClaim{NodeId: localID, ClusterEpoch: epoch, ElectedNode: elected}
-	if local := s.memberList.GetMemberByID(localID); local != nil {
+	// One that is stopping or leaving is letting its addresses go one by one. Whoever holds
+	// one of them too must not give way to it.
+	if local := s.memberList.GetMemberByID(localID); local != nil && !s.stopping.Load() && !s.dropping.Load() {
 		c := local.Claim()
 		out.Status = rpc.MemberStatusEnum(c.Status)
 		out.ActiveIps = c.ActiveIPs

@@ -232,6 +232,7 @@ func (s *Server) witnessWatch(ctx context.Context, localID, mode string) {
 			return
 		}
 		s.witnessFence.fence(now, addrs)
+		s.away.ruledOut(time.Now())
 		if mode != "active-active" {
 			// Stood down entirely: there is nothing left to have kept.
 			s.clearContested()
