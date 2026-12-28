@@ -410,6 +410,7 @@ func (n *TestNode) Join(targetNode *TestNode) error {
 	if err := n.Config.Save(); err != nil {
 		return fmt.Errorf("failed to save config: %v", err)
 	}
+	targetNode.refreshConfigFromDaemon() // the join gave it a new config
 
 	// In tests, enforce expected statuses immediately: target (node1) active, joining node (node2) passive
 	if n.Server != nil {

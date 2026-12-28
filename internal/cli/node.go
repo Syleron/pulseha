@@ -122,11 +122,16 @@ func newNodeRemoveCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "remove",
 		Short: "Remove a node from the cluster",
-		Long: `Remove a node from the cluster with coordinated quorum-based removal across all members.
+		Long: `Remove a node from the cluster. More than half of the nodes that stay must be reachable.
 
-Refused if the machine at the node's address was reset and still holds floating IPs:
-the remaining nodes would bring the same addresses up. Take them down on that machine
-first, or use --force to remove the node anyway.`,
+A node that is running is put into maintenance first, so that it releases its floating
+IPs, and then leaves the cluster by itself. A node that is down is removed as it is: run
+"pulsectl cluster leave" on it, or reset it, before it is used again.
+
+Refused if the node is running but cannot be taken out of service, and if the machine at
+its address was reset and still holds floating IPs: the remaining nodes would bring the
+same addresses up. Take them down on that machine first, or use --force to remove the
+node anyway.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if nodeID == "" {
 				return fmt.Errorf("--node-id is required")
@@ -154,7 +159,7 @@ first, or use --force to remove the node anyway.`,
 	}
 
 	cmd.Flags().StringVar(&nodeID, "node-id", "", "Node ID (UUID) of the node to remove (required)")
-	cmd.Flags().BoolVar(&force, "force", false, "Remove the node even if a machine at its address still holds floating IPs")
+	cmd.Flags().BoolVar(&force, "force", false, "Remove the node even if it may still hold floating IPs")
 	cmd.MarkFlagRequired("node-id")
 
 	return cmd

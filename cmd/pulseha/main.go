@@ -144,7 +144,11 @@ func main() {
 			// so the new pointer has to be handed to everything that
 			// holds one.
 			logger.Info("Reloading configuration...")
-			newCfg, err := cfg.Reload()
+			//
+			// Read over the config in use, not the one from startup: a
+			// reload keeps what the file no longer has, which would bring
+			// back a node removed since.
+			newCfg, err := memberList.Config().Reload()
 			if err != nil {
 				logger.Error("Failed to reload config", "error", err)
 				continue

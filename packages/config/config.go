@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 
 	"github.com/google/uuid"
@@ -74,6 +75,12 @@ type Config struct {
 	Groups  map[string][]string    `json:"floating_ip_groups"`
 	Nodes   map[string]*Node       `json:"nodes"`
 	Plugins map[string]interface{} `json:"plugins"`
+	// Removed lists the ids of nodes removed from the cluster, latest last. A config that
+	// only lacks a node says nothing: its sender may not have heard of the join yet, so
+	// receivers keep the node. Listed here, they drop it, and the node itself leaves.
+	//
+	// Not part of the fingerprint: a build without the field drops it from what it sends.
+	Removed []string `json:"removed_nodes,omitempty"`
 	// Stamp is the cluster config version this content was written at: the
 	// server's Lamport clock over the config, persisted beside the content it
 	// describes so a restarted daemon resumes the clock instead of restarting it
@@ -609,6 +616,7 @@ func (c *Config) clone() *Config {
 		Groups:  make(map[string][]string, len(c.Groups)),
 		Nodes:   make(map[string]*Node, len(c.Nodes)),
 		Plugins: make(map[string]interface{}, len(c.Plugins)),
+		Removed: slices.Clone(c.Removed),
 		Stamp:   c.Stamp,
 	}
 

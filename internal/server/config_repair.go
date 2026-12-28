@@ -134,10 +134,8 @@ func (s *Server) noteConfigDivergence(senderID, incomingHash string) {
 //
 // A peer that has never reported a hash counts in neither tally: its view is
 // unknown, and reading unknown as agreement with either side would invent
-// evidence. The one case this is wrong about is a node removed from the cluster
-// that keeps broadcasting, which would go on voting -- but a removed node still
-// speaking ConfigSync can already push a whole config here, so its vote is the
-// smaller half of that problem.
+// evidence. A node removed from the cluster does not go on voting: ConfigSync
+// refuses what it sends, and forgetPeer drops what it reported before.
 func (s *Server) tallyConfigHashes(localHash, coordinatorHash string) (forCoordinator, accounted int) {
 	s.RLock()
 	localID, _ := s.config.GetLocalNodeUUID()

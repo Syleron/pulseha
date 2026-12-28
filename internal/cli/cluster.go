@@ -100,7 +100,7 @@ func newClusterLeaveCmd() *cobra.Command {
 				return err
 			}
 			defer client.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			resp, err := client.CLI().Leave(ctx, &rpc.LeaveRequest{})
 			if err != nil {

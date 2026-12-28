@@ -296,41 +296,8 @@ func TestAwaitPlacement(t *testing.T) {
 	if err := ml.AwaitPlacement(short); err == nil {
 		t.Error("did not wait for the placement")
 	}
-	removed := make(chan error, 1)
-	go func() { removed <- ml.RemoveMember("gone") }()
-	select {
-	case err := <-removed:
-		t.Error("a member was removed in the middle of the placement")
-		removed <- err
-	case <-time.After(100 * time.Millisecond):
-	}
 	close(finish)
 	if err := ml.AwaitPlacement(t.Context()); err != nil {
 		t.Errorf("after it finished: %v", err)
-	}
-	if err := <-removed; err != nil {
-		t.Error(err)
-	}
-}
-
-// Placing at once here makes `node remove` of a running node report success while the peers
-// pull the node back into their configs, and voting then fails (docs/TEST-PLAN.md #129).
-func TestRemovingANodeStillAsksOneNodeAtATime(t *testing.T) {
-	ips := []string{"10.0.0.1/24", "10.0.0.2/24"}
-	ml, asked, finish := slowCluster(t, ips)
-	removed := make(chan error, 1)
-	go func() { removed <- ml.RemoveMember("gone") }()
-	<-asked
-	select {
-	case id := <-asked:
-		t.Errorf("%s was asked while the first was still busy", id)
-	case <-time.After(300 * time.Millisecond):
-	}
-	close(finish)
-	if err := <-removed; err != nil {
-		t.Fatal(err)
-	}
-	if len(asked) != 1 {
-		t.Errorf("%d more nodes were asked, want 1", len(asked))
 	}
 }

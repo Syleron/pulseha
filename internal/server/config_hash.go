@@ -61,6 +61,8 @@ func sharedConfigHash(cfg *config.Config) (string, error) {
 	// holding the same config at the same version already agree, and a node
 	// that has not yet written its stamp is not diverged from one that has.
 	delete(decoded, persistedStampKey)
+	// See config.Config.Removed. What a removal changes, the nodes, is covered.
+	delete(decoded, removedNodesKey)
 
 	canonicalise(decoded)
 
@@ -78,6 +80,9 @@ const localSettingsKey = "pulseha"
 
 // persistedStampKey is the JSON name of config.Config.Stamp.
 const persistedStampKey = "config_stamp"
+
+// removedNodesKey is the JSON name of config.Config.Removed.
+const removedNodesKey = "removed_nodes"
 
 // locallyPreservedFields are the JSON names of the fields ConfigSync keeps from
 // the local config rather than adopting from a peer. Kept in step with that

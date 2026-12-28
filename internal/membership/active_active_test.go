@@ -302,11 +302,9 @@ func TestRedistributeIPsMergesExistingAssignments(t *testing.T) {
 
 	// Bring-up will fail (no node configs / no network in unit tests) but the
 	// assignment bookkeeping must still be recorded before that.
-	ml.Lock()
-	err := ml.redistributeIPsLocked([]string{"10.0.0.2/24", "10.0.0.3/24"})
-	ml.Unlock()
+	err := ml.Place(ml.PlanPlacement([]string{"10.0.0.2/24", "10.0.0.3/24"}), func() {})
 	if err != nil {
-		t.Fatalf("redistributeIPsLocked returned error: %v", err)
+		t.Fatalf("Place returned error: %v", err)
 	}
 
 	var all []string
@@ -586,11 +584,9 @@ func TestRedistributeIPsSkipsNodeWithoutTheGroup(t *testing.T) {
 	b := newAATestMember("node-b", "host-b", StatusActive, nil)
 	ml := newAATestMemberList(cfg, a, b)
 
-	ml.Lock()
-	err := ml.redistributeIPsLocked(cfg.Groups["RealTest"])
-	ml.Unlock()
+	err := ml.Place(ml.PlanPlacement(cfg.Groups["RealTest"]), func() {})
 	if err != nil {
-		t.Fatalf("redistributeIPsLocked returned error: %v", err)
+		t.Fatalf("Place returned error: %v", err)
 	}
 
 	if len(b.ActiveIPs) != 0 {

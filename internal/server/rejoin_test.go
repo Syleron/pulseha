@@ -32,9 +32,7 @@ func rejoinAs(t *testing.T, s *Server, id string) {
 
 func renameMember(t *testing.T, s *Server, old, id string) {
 	t.Helper()
-	if err := s.memberList.RemoveMember(old); err != nil {
-		t.Fatal(err)
-	}
+	s.memberList.ForgetMember(old)
 	if err := s.memberList.AddMember(id, id, "127.0.0.1", "1"); err != nil {
 		t.Fatal(err)
 	}
