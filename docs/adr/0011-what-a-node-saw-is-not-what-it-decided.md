@@ -1,6 +1,6 @@
 # What a node saw is not what it decided
 
-**Status: accepted, built.**
+**Status: accepted, built, verified on real daemons with a Docker rig (2026-12-28).**
 
 Nodes tell each other everyone's role in one message, the state broadcast. It was sent for two
 different reasons, and the receiver could not tell which. After a promotion it says what has been
@@ -53,4 +53,6 @@ may be serving, and still counts.
 - **A node that takes a role by mistake keeps it for up to that time** when only broadcasts of what was
   seen speak against it. A decision still changes it at once.
 - **Mixed versions.** An older node sends no mark, so what it saw is taken for a decision, as before, and
-  it takes everything it is sent for one. A cluster is protected as far as it is upgraded.
+  it takes everything it is sent for one. A handoff is only safe from this once every node is upgraded.
+- **It does not shorten the time addresses are on two nodes after a network cut heals.** That is the time
+  the Coordinator takes to see the others again (TEST-PLAN #133).
