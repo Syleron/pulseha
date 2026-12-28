@@ -81,6 +81,17 @@ const localSettingsKey = "pulseha"
 // persistedStampKey is the JSON name of config.Config.Stamp.
 const persistedStampKey = "config_stamp"
 
+// configHash is sharedConfigHash of the config in use. It takes the server lock, because a
+// change to a group or an assignment edits that config in place, and Go ends the process when
+// a map is read and written at once.
+func (s *Server) configHash() (string, error) {
+	s.RLock()
+	defer s.RUnlock()
+	s.config.Lock()
+	defer s.config.Unlock()
+	return sharedConfigHash(s.config)
+}
+
 // removedNodesKey is the JSON name of config.Config.Removed.
 const removedNodesKey = "removed_nodes"
 

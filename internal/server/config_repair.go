@@ -80,7 +80,7 @@ func (s *Server) noteConfigDivergence(senderID, incomingHash string) {
 	}
 	s.recordPeerConfigHash(senderID, incomingHash)
 
-	localHash, err := sharedConfigHash(s.currentConfig())
+	localHash, err := s.configHash()
 	if err != nil || localHash == "" {
 		return
 	}
@@ -254,7 +254,7 @@ func (s *Server) repairConfigFrom(coordinatorID string) {
 		s.logger.Error("CONFIG_REPAIR: the coordinator's config was not applied",
 			"coordinator", coordinatorID, "message", message)
 	default:
-		after, hashErr := sharedConfigHash(s.currentConfig())
+		after, hashErr := s.configHash()
 		if hashErr != nil {
 			s.logger.Warn("CONFIG_REPAIR: applied, but could not re-fingerprint",
 				"coordinator", coordinatorID, "error", hashErr)

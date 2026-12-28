@@ -417,6 +417,17 @@ message UpdateConfigResponse {
 message SetMaintenanceRequest {
     bool enable = 1;   // true = enter maintenance, false = exit maintenance
     string node_id = 2; // optional: target node UUID; defaults to local node if empty
+    // The node is about to be removed: it lets go of its addresses but publishes nothing.
+    // The removal is the config change, and a version of the node's own would compete with
+    // what the other nodes change meanwhile. A build that predates this publishes.
+    bool leaving = 3;
+}
+
+// The detail of the refusal a node gets that was removed from the cluster and does not
+// know it yet: it was down, cut off or frozen at the time. See refuseRemoved.
+message NodeRemoved {
+    string node_id = 1;
+    int32 change = 2; // config.RemovedNode.Change
 }
 
 message SetMaintenanceResponse {

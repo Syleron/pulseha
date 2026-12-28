@@ -125,13 +125,13 @@ func newNodeRemoveCmd() *cobra.Command {
 		Long: `Remove a node from the cluster. More than half of the nodes that stay must be reachable.
 
 A node that is running is put into maintenance first, so that it releases its floating
-IPs, and then leaves the cluster by itself. A node that is down is removed as it is: run
-"pulsectl cluster leave" on it, or reset it, before it is used again.
+IPs, and then leaves the cluster by itself. A node that is down is removed as it is, and
+leaves when it next reaches a node of the cluster.
 
-Refused if the node is running but cannot be taken out of service, and if the machine at
-its address was reset and still holds floating IPs: the remaining nodes would bring the
-same addresses up. Take them down on that machine first, or use --force to remove the
-node anyway.`,
+Refused if the node is running but cannot be taken out of service or does not answer, and
+if the machine at its address was reset and still holds floating IPs: the remaining nodes
+would bring the same addresses up. Stop PulseHA there or take them down first, or use
+--force to remove the node anyway.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if nodeID == "" {
 				return fmt.Errorf("--node-id is required")

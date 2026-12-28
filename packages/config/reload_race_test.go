@@ -166,15 +166,15 @@ func TestReloadReturnsFreshConfigAndLeavesReceiverIntact(t *testing.T) {
 // A reload that forgot which nodes were removed would let one of them back in.
 func TestReloadKeepsTheRemovedNodes(t *testing.T) {
 	t.Setenv("PULSEHA_TEST", "true") // the file is not read, so what is left is the copy
-	live := &Config{Removed: []string{"gone"}}
+	live := &Config{Removed: []RemovedNode{{ID: "gone", Change: 1}}}
 	fresh, err := live.Reload()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fresh.Removed) != 1 || fresh.Removed[0] != "gone" {
+	if len(fresh.Removed) != 1 || fresh.Removed[0] != (RemovedNode{ID: "gone", Change: 1}) {
 		t.Fatalf("got %v", fresh.Removed)
 	}
-	if fresh.Removed[0] = "x"; live.Removed[0] != "gone" {
+	if fresh.Removed[0].ID = "x"; live.Removed[0].ID != "gone" {
 		t.Error("the two share the list")
 	}
 }

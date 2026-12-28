@@ -278,7 +278,7 @@ func (h *HealthChecker) Start(interval time.Duration) {
 
 	if h.stopped.Load() {
 		h.logger.Debug("Health checker is stopped, reinitializing...")
-		h.stopChan = make(chan struct{})
+		h.stopChan, h.stopOnce = make(chan struct{}), sync.Once{}
 		h.stopped.Store(false)
 	}
 	h.checkTicker = time.NewTicker(interval)
@@ -288,7 +288,7 @@ func (h *HealthChecker) Start(interval time.Duration) {
 	h.logger.Debug("Adding initial delay before starting health checks...")
 	time.Sleep(500 * time.Millisecond)
 
-	go h.run()
+	go h.run(h.checkTicker, h.stopChan)
 	h.logger.Debug("Health checker is now running")
 }
 
@@ -327,43 +327,27 @@ func (h *HealthChecker) Stop() {
 	})
 }
 
-// run executes the health check loop
-func (h *HealthChecker) run() {
+// run executes the health check loop. ticker and stop are those of the Start it belongs to: a
+// loop that finds the ones of a later Start goes on beside the loop that has them.
+func (h *HealthChecker) run(ticker *time.Ticker, stop <-chan struct{}) {
 	h.logger.Debug("Health check loop started")
 	for {
 		select {
-		case <-h.stopChan:
+		case <-stop:
 			h.logger.Debug("Health checker stopping")
 			return
-		default:
-			h.RLock()
-			if !h.ready.Load() || h.stopped.Load() || h.checkTicker == nil {
-				h.RUnlock()
-				return
-			}
-			ticker := h.checkTicker
-			h.RUnlock()
-
-			select {
-			case <-ticker.C:
-				// Record heartbeat tick
-				h.Lock()
-				h.lastTick = time.Now()
-				h.Unlock()
-				h.RLock()
-				if !h.ready.Load() || h.stopped.Load() {
-					h.RUnlock()
-					return
-				}
-				h.RUnlock()
-
-				// Removed debug log to reduce noise - health checks run every second
-				h.performHealthChecks()
-			case <-h.stopChan:
-				h.logger.Debug("Health checker stopping")
-				return
-			}
+		case <-ticker.C:
 		}
+		h.Lock()
+		running := h.ready.Load() && !h.stopped.Load()
+		if running {
+			h.lastTick = time.Now()
+		}
+		h.Unlock()
+		if !running {
+			return
+		}
+		h.performHealthChecks()
 	}
 }
 
@@ -444,11 +428,11 @@ func (h *HealthChecker) performHealthChecks() {
 			member.mu.Unlock()
 			// Add to display status (local node)
 			clusterStatus = append(clusterStatus, fmt.Sprintf("%s(local/%s)",
-				member.Hostname, StatusToString(member.Status)))
+				member.Hostname, StatusToString(member.GetStatus())))
 
 			// Add to comparison status (without latency for change detection)
 			clusterStatusForComparison = append(clusterStatusForComparison, fmt.Sprintf("%s(%s)",
-				member.Hostname, StatusToString(member.Status)))
+				member.Hostname, StatusToString(member.GetStatus())))
 			continue
 		}
 
@@ -583,9 +567,9 @@ func (h *HealthChecker) performHealthChecks() {
 			}
 
 			clusterStatus = append(clusterStatus, fmt.Sprintf("%s(unreachable/%s)",
-				member.Hostname, StatusToString(member.Status)))
+				member.Hostname, StatusToString(member.GetStatus())))
 			clusterStatusForComparison = append(clusterStatusForComparison, fmt.Sprintf("%s(%s)",
-				member.Hostname, StatusToString(member.Status)))
+				member.Hostname, StatusToString(member.GetStatus())))
 			failedMembers = append(failedMembers, member.Hostname)
 			continue
 		}
@@ -726,7 +710,7 @@ func (h *HealthChecker) performHealthChecks() {
 	// Check for active node failure and initiate failover if needed
 	if localMember != nil {
 		h.logger.Debug("HEALTH_CHECK: Local member has status, checking for active node failure", "hostname",
-			localMember.Hostname, "status", StatusToString(localMember.Status))
+			localMember.Hostname, "status", StatusToString(localMember.GetStatus()))
 		// Always check for active node failure, not just when passive. Runs off
 		// the tick — see startReconcilePass for why.
 		h.startReconcilePassLocked()
@@ -2312,6 +2296,7 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 			member.Hostname, err)
 		return membershipUnverified, StatusUnknown
 	}
+	h.members.intercept(remoteClient, func() *config.Config { return cfg })
 	if err := remoteClient.Connect(member.IP, member.Port, creds); err != nil {
 		h.logger.Warnf("checkClusterMembership: failed to connect to %s (%s:%s): %v",
 			member.Hostname, member.IP, member.Port, err)

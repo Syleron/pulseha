@@ -20,8 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -83,9 +85,9 @@ func (p *memberPeer) ConfigSync(_ context.Context, req *rpc.ConfigSyncRequest) (
 		return &rpc.ConfigSyncResponse{Success: true}, nil // member states only
 	}
 	p.mu.Lock()
-	p.last, p.at = config.Config{Nodes: full.Nodes, Removed: full.Removed}, full.Version
+	p.last, p.at = config.Config{Nodes: full.Nodes, Groups: full.Groups, Removed: full.Removed}, full.Version
 	p.mu.Unlock()
-	if namesRemoved(&config.Config{Nodes: full.Nodes, Removed: full.Removed}, p.id) && !p.oldBuild {
+	if isRemoval(changeOf(full.Removed, p.id)) && !p.oldBuild {
 		p.note("told to leave")
 		return &rpc.ConfigSyncResponse{Success: true, Message: leavingClusterMessage}, nil
 	}
@@ -127,6 +129,15 @@ func newRemovalServer(t *testing.T) *Server {
 	return s
 }
 
+// removedOnce is a removed list of nodes that did not join again.
+func removedOnce(ids ...string) []config.RemovedNode {
+	var removed []config.RemovedNode
+	for _, id := range ids {
+		removed = append(removed, config.RemovedNode{ID: id, Change: 1})
+	}
+	return removed
+}
+
 func serveMember(t *testing.T, s *Server, p *memberPeer) *memberPeer {
 	t.Helper()
 	setVoterAddress(t, s, p.id, serveVoter(t, p))
@@ -166,7 +177,7 @@ func TestRemovingANodeIsOneConfigChangeForEveryNode(t *testing.T) {
 	stamp := s.loadConfigStamp().version
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if stamp <= before || b.at != stamp || nodeIDs(&b.last) != "a,b" || !slices.Equal(b.last.Removed, []string{"c"}) {
+	if stamp <= before || b.at != stamp || nodeIDs(&b.last) != "a,b" || !slices.Equal(b.last.Removed, removedOnce("c")) {
 		t.Errorf("sent version %d (held %d, was %d) with nodes %s, removed %v", b.at, stamp, before, nodeIDs(&b.last), b.last.Removed)
 	}
 	if nodeIDs(s.currentConfig()) != "a,b" || s.memberList.GetMemberByID("c") != nil {
@@ -177,7 +188,7 @@ func TestRemovingANodeIsOneConfigChangeForEveryNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(data, onDisk); err != nil || nodeIDs(onDisk) != "a,b" || !slices.Equal(onDisk.Removed, []string{"c"}) {
+	if err := json.Unmarshal(data, onDisk); err != nil || nodeIDs(onDisk) != "a,b" || !slices.Equal(onDisk.Removed, removedOnce("c")) {
 		t.Errorf("saved nodes %s, removed %v, err %v", nodeIDs(onDisk), onDisk.Removed, err)
 	}
 }
@@ -246,7 +257,7 @@ func TestAFailedSaveRemovesNothing(t *testing.T) {
 	config.CONFIG_LOCATION = filepath.Join(t.TempDir(), "no", "such", "dir", "config.json")
 	s.config.Pulse.HealthCheckInterval = -1 // and does not validate, wherever it is written
 	held, before := s.config, s.loadConfigStamp().version
-	if err := s.commitNodeRemoval("c", true); err == nil {
+	if _, err := s.commitNodeRemoval("c"); err == nil {
 		t.Fatal("reported as saved")
 	}
 	if s.config != held || nodeIDs(held) != "a,b,c" || len(held.Removed) > 0 || s.memberList.GetMemberByID("c") == nil ||
@@ -276,9 +287,9 @@ func TestTheRemoveCall(t *testing.T) {
 			t.Errorf("%+v, nodes %s", r, nodeIDs(s.currentConfig()))
 		}
 	}
-	// Whoever coordinates it publishes it. Two versions of one removal would compete.
-	if s.loadConfigStamp().version != before {
-		t.Error("published it as well")
+	// The build that asks gives its own change no version, so this is the only one it gets.
+	if got := s.loadConfigStamp().version; got != before+1 {
+		t.Errorf("at version %d, was %d", got, before)
 	}
 	if m := s.memberList.GetMemberByID("a"); len(m.GetActiveIPs()) > 0 {
 		t.Errorf("placed addresses here: %v", m.GetActiveIPs())
@@ -287,6 +298,16 @@ func TestTheRemoveCall(t *testing.T) {
 
 // syncFrom sends s the config it holds, as edited, from another node at a version.
 func syncFrom(t *testing.T, s *Server, sender string, version int64, edit func(*config.Config)) *rpc.ConfigSyncResponse {
+	t.Helper()
+	r, err := s.ConfigSync(t.Context(), &rpc.ConfigSyncRequest{Config: configPayload(t, s, sender, version, edit)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.asyncReconfigures.Wait()
+	return r
+}
+
+func configPayload(t *testing.T, s *Server, sender string, version int64, edit func(*config.Config)) []byte {
 	t.Helper()
 	data, err := json.Marshal(s.currentConfig())
 	if err != nil {
@@ -301,12 +322,58 @@ func syncFrom(t *testing.T, s *Server, sender string, version int64, edit func(*
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := s.ConfigSync(t.Context(), &rpc.ConfigSyncRequest{Config: payload})
+	return payload
+}
+
+// A node that left has an empty config, and an older build sends it without a version. A node
+// that takes it over has no groups any more, and cannot release what it holds.
+func TestAConfigWithoutNodesIsRefused(t *testing.T) {
+	s := newRemovalServer(t)
+	groups := maps.Clone(s.config.Groups)
+	for _, version := range []string{``, `"config_version": 99, "config_origin": "b", "sender_id": "b",`} {
+		r, err := s.ConfigSync(t.Context(), &rpc.ConfigSyncRequest{Config: []byte(
+			`{` + version + ` "pulseha": {"mode": "active-passive"}, "nodes": {}, "floating_ip_groups": {}}`)})
+		s.asyncReconfigures.Wait()
+		if err != nil || r.Success || !isPermanentRejection(r.Message) {
+			t.Errorf("answered %+v, %v", r, err)
+		}
+		if cfg := s.currentConfig(); len(groups) == 0 || !reflect.DeepEqual(cfg.Groups, groups) || nodeIDs(cfg) != "a,b,c" {
+			t.Errorf("groups %v, nodes %s", cfg.Groups, nodeIDs(cfg))
+		}
+	}
+}
+
+// Two nodes that leave at once each remove the other.
+func TestARemovalIsSentAsItWasMadeWhenThisNodeLeavesToo(t *testing.T) {
+	s := newRemovalServer(t)
+	s.releaseIP = func(string, string) error { return nil }
+	held := s.config
+	payload, err := s.commitNodeRemoval("c")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.asyncReconfigures.Wait()
-	return r
+	held.Groups["late"], held.Nodes["a"].IPGroups["late"] = nil, nil
+	if now := s.config; len(now.Groups) != 1 || len(now.Nodes["a"].IPGroups) != 1 {
+		t.Error("shares its maps with the config before it, which has another lock")
+	}
+	version := s.loadConfigStamp().version
+	s.leaveCluster()
+	var sent struct {
+		config.Config
+		Version int64          `json:"config_version"`
+		Sender  string         `json:"sender_id"`
+		States  map[string]int `json:"member_states"`
+	}
+	if err := json.Unmarshal(payload, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if nodeIDs(&sent.Config) != "a,b" || len(sent.Groups) == 0 || sent.Version != version || sent.Sender != "a" ||
+		!reflect.DeepEqual(sent.Removed, removedOnce("c")) || len(sent.States) != 2 {
+		t.Errorf("sent %s", payload)
+	}
+	if _, err := buildFullConfigPayload(s.currentConfig(), nil, 1, "", "", configStamp{}); err == nil {
+		t.Error("a node in no cluster has a config to send")
+	}
 }
 
 func TestAConfigRemovesOnlyTheNodesItNames(t *testing.T) {
@@ -314,7 +381,7 @@ func TestAConfigRemovesOnlyTheNodesItNames(t *testing.T) {
 	without := func(removed ...string) func(*config.Config) {
 		return func(cfg *config.Config) {
 			delete(cfg.Nodes, "c")
-			cfg.Removed = removed
+			cfg.Removed = removedOnce(removed...)
 		}
 	}
 	if r := syncFrom(t, s, "b", 5, without()); !r.Success || nodeIDs(s.currentConfig()) != "a,b,c" {
@@ -344,11 +411,14 @@ func TestAConfigRemovesOnlyTheNodesItNames(t *testing.T) {
 		t.Errorf("it put itself back: %+v, nodes %s", r, nodeIDs(s.currentConfig()))
 	}
 	// A build without the field drops it from what it sends.
-	if syncFrom(t, s, "b", 7, without()); !slices.Equal(s.currentConfig().Removed, []string{"c"}) {
+	if syncFrom(t, s, "b", 7, without()); !slices.Equal(s.currentConfig().Removed, removedOnce("c")) {
 		t.Errorf("forgot the removal: %v", s.currentConfig().Removed)
 	}
 	// It joined again, through b.
-	if r := syncFrom(t, s, "b", 8, back); !r.Success || nodeIDs(s.currentConfig()) != "a,b,c" || len(s.currentConfig().Removed) > 0 {
+	if r := syncFrom(t, s, "b", 8, func(cfg *config.Config) {
+		back(cfg)
+		cfg.Removed = []config.RemovedNode{{ID: "c", Change: 2}}
+	}); !r.Success || nodeIDs(s.currentConfig()) != "a,b,c" || s.removedAt("c") != 0 {
 		t.Errorf("%+v, nodes %s, removed %v", r, nodeIDs(s.currentConfig()), s.currentConfig().Removed)
 	}
 	if r := syncFrom(t, s, "c", 9, func(*config.Config) {}); !r.Success {
@@ -359,7 +429,7 @@ func TestAConfigRemovesOnlyTheNodesItNames(t *testing.T) {
 func TestANodeThatWasRemovedLeaves(t *testing.T) {
 	gone := func(cfg *config.Config) {
 		delete(cfg.Nodes, "a")
-		cfg.Removed = []string{"a"}
+		cfg.Removed = removedOnce("a")
 	}
 	s := newRemovalServer(t)
 	var mu sync.Mutex
@@ -370,14 +440,22 @@ func TestANodeThatWasRemovedLeaves(t *testing.T) {
 		released = append(released, iface+" "+ip)
 		return nil
 	}
-	if syncFrom(t, s, "b", 5, func(*config.Config) {}); nodeIDs(s.currentConfig()) != "a,b,c" {
+	// It joined again since. This is from a node that had not heard of that, and its version
+	// is higher because it changed something else.
+	if syncFrom(t, s, "b", 5, func(cfg *config.Config) {
+		cfg.Removed = []config.RemovedNode{{ID: "a", Change: 2}}
+	}); nodeIDs(s.currentConfig()) != "a,b,c" {
 		t.Fatal("precondition")
 	}
-	// It joined again since, at version 5. This is what someone sent before that.
-	if r := syncFrom(t, s, "b", 4, gone); r.Message == leavingClusterMessage || nodeIDs(s.currentConfig()) != "a,b,c" || len(released) > 0 {
+	if r := syncFrom(t, s, "b", 6, gone); r.Message == leavingClusterMessage || nodeIDs(s.currentConfig()) != "a,b,c" || len(released) > 0 {
 		t.Fatalf("an old removal sent it away: %+v", r)
 	}
-	if r := syncFrom(t, s, "b", 6, gone); !r.Success || r.Message != leavingClusterMessage {
+	// Removed again. The version does not matter: the one held can be from another removal.
+	again := func(cfg *config.Config) {
+		gone(cfg)
+		cfg.Removed = []config.RemovedNode{{ID: "a", Change: 3}}
+	}
+	if r := syncFrom(t, s, "b", 4, again); !r.Success || r.Message != leavingClusterMessage {
 		t.Fatalf("%+v", r)
 	}
 	if want := []string{"pulseha-no-such-a 10.0.0.1/32", "pulseha-no-such-a 10.0.0.2/32"}; !slices.Equal(released, want) {
@@ -394,16 +472,16 @@ func TestANodeThatWasRemovedLeaves(t *testing.T) {
 	}
 }
 
-func TestAJoinTakesTheNodeOffTheRemovedList(t *testing.T) {
+func TestAJoinOutranksTheRemovalBefore(t *testing.T) {
 	s := newRemovalServer(t)
-	if err := s.commitNodeRemoval("c", true); err != nil {
+	if _, err := s.commitNodeRemoval("c"); err != nil {
 		t.Fatal(err)
 	}
 	r, err := s.HandleNodeJoin(t.Context(), &rpc.JoinRequest{NodeId: "c", Hostname: "c", BindIp: "127.0.0.1", BindPort: "3", Token: "vote-test-secret"})
 	if err != nil || !r.Success {
 		t.Fatal(r, err)
 	}
-	if cfg := s.currentConfig(); cfg.Nodes["c"] == nil || len(cfg.Removed) > 0 || s.wasRemoved("c") {
+	if cfg := s.currentConfig(); cfg.Nodes["c"] == nil || changeOf(cfg.Removed, "c") != 2 || s.removedAt("c") != 0 {
 		t.Errorf("nodes %s, removed %v", nodeIDs(cfg), cfg.Removed)
 	}
 }
@@ -421,7 +499,7 @@ func TestAJoinDuringARemovalIsKept(t *testing.T) {
 		var both sync.WaitGroup
 		both.Go(func() {
 			for i := range removals {
-				if err := s.commitNodeRemoval(fmt.Sprintf("old%d", i), true); err != nil {
+				if _, err := s.commitNodeRemoval(fmt.Sprintf("old%d", i)); err != nil {
 					t.Error(err)
 				}
 			}
@@ -441,24 +519,34 @@ func TestAJoinDuringARemovalIsKept(t *testing.T) {
 }
 
 func TestTheRemovedListIsBoundedAndNotPartOfTheFingerprint(t *testing.T) {
-	var held []string
+	var held []config.RemovedNode
 	for i := range maxRemovedNodes {
-		held = append(held, fmt.Sprint(i))
+		held = append(held, removedOnce(fmt.Sprint(i))...)
 	}
-	nodes := map[string]*config.Node{"5": {}}
-	got := mergeRemoved(held, []string{"7", "new", "newer"}, nodes)
-	if len(got) != maxRemovedNodes || slices.Contains(got, "0") || slices.Contains(got, "5") || !slices.Equal(got[len(got)-2:], []string{"new", "newer"}) {
+	got := mergeRemoved(held, []config.RemovedNode{{ID: "", Change: 1}, {ID: "7", Change: 1}, {ID: "9", Change: 2}, {ID: "new", Change: 1}})
+	if len(got) != maxRemovedNodes || changeOf(got, "0") != 0 || changeOf(got, "7") != 1 || changeOf(got, "") != 0 ||
+		!slices.Equal(got[len(got)-2:], []config.RemovedNode{{ID: "9", Change: 2}, {ID: "new", Change: 1}}) {
 		t.Errorf("got %v", got)
 	}
-	if namesRemoved(&config.Config{Nodes: nodes, Removed: []string{"5", ""}}, "5") || namesRemoved(&config.Config{Removed: []string{""}}, "") {
-		t.Error("a node that is a member again, or has no id, counts as removed")
+	if got := mergeRemoved([]config.RemovedNode{{ID: "x", Change: 4}}, removedOnce("x")); changeOf(got, "x") != 4 {
+		t.Errorf("went back to an older removal: %v", got)
 	}
+	for _, step := range []struct {
+		held    int
+		removal bool
+		want    int
+	}{{0, true, 1}, {0, false, 2}, {1, false, 2}, {2, true, 3}, {1, true, 3}, {2, false, 4}} {
+		if got := changeOf(recordChange([]config.RemovedNode{{ID: "x", Change: step.held}}, "x", step.removal), "x"); got != step.want {
+			t.Errorf("%+v: got %d", step, got)
+		}
+	}
+	nodes := map[string]*config.Node{"5": {}}
 	cfg := &config.Config{Nodes: nodes}
 	without, err := sharedConfigHash(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Removed = []string{"x"}
+	cfg.Removed = removedOnce("x")
 	if with, _ := sharedConfigHash(cfg); with != without {
 		t.Error("two nodes with the same config, one of them on a build without the list, look diverged")
 	}
@@ -513,40 +601,136 @@ func TestARemovalWaitsForAPlacement(t *testing.T) {
 	}
 }
 
-// The peer tells the leaving node, by config, before it answers the leaving node's command.
-func TestLeavingWhileAPeerSendsTheRemoval(t *testing.T) {
-	s := newRemovalServer(t)
-	b := &leavingPeer{memberPeer: memberPeer{id: "b"}}
-	b.during = func() {
+// What can happen to this node while a peer handles its request to be removed.
+func TestLeavingWhileThePeerIsAtWork(t *testing.T) {
+	told := func(t *testing.T, s *Server) {
 		if r := syncFrom(t, s, "b", 9, func(cfg *config.Config) {
 			delete(cfg.Nodes, "a")
-			cfg.Removed = []string{"a"}
+			cfg.Removed = removedOnce("a")
 		}); r.Message != leavingClusterMessage {
 			t.Errorf("%+v", r)
 		}
 	}
-	setVoterAddress(t, s, "b", serveVoter(t, b))
-	done := make(chan *rpc.LeaveResponse, 1)
-	go func() {
-		r, _ := s.Leave(context.Background(), &rpc.LeaveRequest{NodeId: "a"})
-		done <- r
-	}()
-	select {
-	case r := <-done:
-		if r == nil || !r.Success || s.currentConfig().Pulse.LocalNode != "" {
-			t.Errorf("%+v", r)
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("cluster leave did not return")
+	for name, tc := range map[string]struct {
+		during func(*testing.T, *Server)
+		fail   bool
+	}{
+		"the peer sends the removal, then answers": {during: told},
+		"the peer sends the removal, then fails":   {during: told, fail: true},
+		"the peer is removed":                      {during: func(_ *testing.T, s *Server) { s.forgetPeer("b") }},
+		"the peers have left as well": {fail: true, during: func(t *testing.T, s *Server) {
+			for _, id := range []string{"b", "c"} {
+				if _, err := s.commitNodeRemoval(id); err != nil {
+					t.Error(err)
+				}
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newRemovalServer(t)
+			b := &leavingPeer{memberPeer: memberPeer{id: "b"}, fail: tc.fail, during: func() { tc.during(t, s) }}
+			setVoterAddress(t, s, "b", serveVoter(t, b))
+			done := make(chan *rpc.LeaveResponse, 1)
+			go func() {
+				r, _ := s.Leave(context.Background(), &rpc.LeaveRequest{NodeId: "a"})
+				done <- r
+			}()
+			select {
+			case r := <-done:
+				if r == nil || !r.Success || s.currentConfig().Pulse.LocalNode != "" {
+					t.Errorf("%+v", r)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("cluster leave did not return")
+			}
+		})
 	}
 }
 
 type leavingPeer struct {
 	memberPeer
 	during func()
+	fail   bool
 }
 
 func (p *leavingPeer) CoordinateRemoval(context.Context, *rpc.CoordinateRemovalRequest) (*rpc.CoordinateRemovalResponse, error) {
 	p.during()
-	return &rpc.CoordinateRemovalResponse{Success: true}, nil
+	return &rpc.CoordinateRemovalResponse{Success: !p.fail}, nil
+}
+
+// The others hear of it with the removal. A version of its own would compete with theirs.
+func TestANodeThatIsAboutToBeRemovedPublishesNothing(t *testing.T) {
+	s := newRemovalServer(t)
+	for _, step := range []struct {
+		leaving bool
+		version int64
+	}{{true, 0}, {false, 1}} {
+		before := s.loadConfigStamp().version
+		r, err := s.SetMaintenance(t.Context(), &rpc.SetMaintenanceRequest{NodeId: "a", Enable: true, Leaving: step.leaving})
+		if err != nil || !r.Success || !s.currentConfig().Nodes["a"].Maintenance || s.loadConfigStamp().version != before+step.version {
+			t.Errorf("leaving %v: %+v, %v, version %d after %d", step.leaving, r, err, s.loadConfigStamp().version, before)
+		}
+	}
+}
+
+// The IP monitor reads the groups and who has them under the config's lock alone, on every
+// pass. Reading a map while it is written ends the daemon.
+func TestChangingGroupsWhileTheMonitorReadsThem(t *testing.T) {
+	s := newRemovalServer(t)
+	s.config.Pulse.Mode = "active-passive"
+	s.config.Nodes["a"].IPGroups = map[string][]string{}
+	cfg := s.config
+	done := make(chan struct{})
+	var reading sync.WaitGroup
+	reading.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			cfg.Lock()
+			for _, groups := range cfg.Nodes["a"].IPGroups {
+				for _, group := range groups {
+					_ = len(cfg.Groups[group])
+				}
+			}
+			for _, ips := range cfg.Groups {
+				_ = len(ips)
+			}
+			cfg.Unlock()
+		}
+	})
+	defer func() { close(done); reading.Wait() }()
+
+	type answer interface {
+		GetSuccess() bool
+		GetMessage() string
+	}
+	check := func(what string, r answer, err error) {
+		t.Helper()
+		if err != nil || !r.GetSuccess() {
+			t.Fatalf("%s: %v, %v", what, r, err)
+		}
+	}
+	const iface = "pulseha-no-such-a"
+	for range 20 {
+		created, err := s.CreateGroup(t.Context(), &rpc.CreateGroupRequest{Name: "new"})
+		check("create", created, err)
+		added, err := s.AddIPToGroup(t.Context(), &rpc.AddIPToGroupRequest{GroupName: "new", Ip: "10.0.0.9/32"})
+		check("add", added, err)
+		assigned, err := s.AssignGroupToNode(t.Context(), &rpc.AssignGroupRequest{GroupName: "new", NodeId: "a", Interface: iface})
+		check("assign", assigned, err)
+		unassigned, err := s.UnassignGroupFromNode(t.Context(), &rpc.UnassignGroupRequest{GroupName: "new", NodeId: "a", Interface: iface})
+		check("unassign", unassigned, err)
+		if err := s.commitIPRemoval("new", "10.0.0.9/32"); err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.AssignGroupToNode(t.Context(), &rpc.AssignGroupRequest{GroupName: "new", NodeId: "a", Interface: iface})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deleted, err := s.DeleteGroup(t.Context(), &rpc.DeleteGroupRequest{GroupName: "new", Force: true})
+		check("delete", deleted, err)
+	}
 }

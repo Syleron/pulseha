@@ -11,9 +11,12 @@ import (
 	"time"
 
 	log "github.com/charmbracelet/log"
+	"github.com/syleron/pulseha/internal/client"
+	"github.com/syleron/pulseha/internal/clustertls"
 	"github.com/syleron/pulseha/internal/ipam"
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/pulselock"
+	"google.golang.org/grpc"
 )
 
 // MemberList defines our member list object
@@ -42,6 +45,10 @@ type MemberList struct {
 	// foreign. See RetireClusterToken. Atomic for the same reason as certDir: the
 	// health checker and the HealthCheck handler both read it on every call.
 	retiredToken atomic.Pointer[retiredClusterToken]
+
+	// interceptor makes what goes around every call to a member. Atomic for the same reason
+	// as certDir. See InterceptCalls.
+	interceptor atomic.Pointer[func(clustertls.Snapshot) grpc.UnaryClientInterceptor]
 
 	// placing is closed when the latest Place has finished; nil if there was none.
 	placing atomic.Pointer[chan struct{}]
@@ -106,6 +113,19 @@ func (m *MemberList) CertDir() string {
 		return *dir
 	}
 	return ""
+}
+
+// InterceptCalls puts what make returns around every call to a member from now on. It is
+// given where to read the config, which it must not take from the member list: a call can be
+// made with this list locked.
+func (m *MemberList) InterceptCalls(make func(clustertls.Snapshot) grpc.UnaryClientInterceptor) {
+	m.interceptor.Store(&make)
+}
+
+func (m *MemberList) intercept(c *client.Client, snapshot clustertls.Snapshot) {
+	if make := m.interceptor.Load(); make != nil {
+		c.Intercept((*make)(snapshot))
+	}
 }
 
 // NewMemberList creates a new member list

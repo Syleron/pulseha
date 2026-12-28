@@ -97,6 +97,7 @@ func (s *Server) dialPeerNotingStranger(c *client.Client, ip, port string) (unna
 		return nil, err
 	}
 	unnamed = noteUnnamedCertificate(creds)
+	c.Intercept(s.asThisNode(s.clusterSnapshot()))
 	if err := c.Connect(ip, port, creds); err != nil {
 		return nil, err
 	}
@@ -127,15 +128,16 @@ func (s *Server) newClusterGRPCServer() (srv *grpc.Server, tlsServed bool, err e
 		return nil, false, fmt.Errorf("cluster TLS credentials could not be built: %w", err)
 	}
 
+	checks := []grpc.UnaryServerInterceptor{s.refuseRemoved}
 	var opts []grpc.ServerOption
 	if creds != nil {
 		// The interceptor goes on with the credentials and only with them. It is
 		// what refuses a certificate the config does not name, which the handshake
 		// no longer does -- see ServerCredentials for why that had to move.
-		opts = append(opts,
-			grpc.Creds(credentials.NewTLS(creds)),
-			grpc.UnaryInterceptor(s.authorisePeer))
+		opts = append(opts, grpc.Creds(credentials.NewTLS(creds)))
+		checks = append(checks, s.authorisePeer)
 	}
+	opts = append(opts, grpc.ChainUnaryInterceptor(checks...))
 
 	srv = grpc.NewServer(opts...)
 	rpc.RegisterServerServer(srv, s)

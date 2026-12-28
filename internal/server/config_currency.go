@@ -286,6 +286,30 @@ func (s *Server) pullConfigFrom(peerID string) (applied bool, stamp configStamp,
 	return true, stamp, nil
 }
 
+// fetchedConfig is what fetchConfigs got from one node.
+type fetchedConfig struct {
+	from    string
+	payload []byte
+	stamp   configStamp
+	err     error
+}
+
+// fetchConfigs asks nodes for their config, all at once.
+func (s *Server) fetchConfigs(nodes map[string]*config.Node) []fetchedConfig {
+	answers := make(chan fetchedConfig, len(nodes))
+	for id, node := range nodes {
+		go func() {
+			payload, stamp, err := s.fetchConfigFrom(id, node)
+			answers <- fetchedConfig{from: id, payload: payload, stamp: stamp, err: err}
+		}()
+	}
+	got := make([]fetchedConfig, 0, len(nodes))
+	for range nodes {
+		got = append(got, <-answers)
+	}
+	return got
+}
+
 // fetchConfigFrom is the FetchConfig round trip, returning the payload and the
 // stamp it carries.
 func (s *Server) fetchConfigFrom(peerID string, node *config.Node) ([]byte, configStamp, error) {
@@ -422,29 +446,14 @@ func (s *Server) syncConfigAtStartup() {
 	}
 	held := s.loadConfigStamp()
 
-	type answer struct {
-		id      string
-		payload []byte
-		stamp   configStamp
-		err     error
-	}
-	answers := make(chan answer, len(peers))
-	for id, node := range peers {
-		go func(id string, node *config.Node) {
-			payload, stamp, err := s.fetchConfigFrom(id, node)
-			answers <- answer{id: id, payload: payload, stamp: stamp, err: err}
-		}(id, node)
-	}
-
 	var (
-		newest    answer
+		newest    fetchedConfig
 		reachable int
 		behind    []string
 	)
-	for range peers {
-		a := <-answers
+	for _, a := range s.fetchConfigs(peers) {
 		if a.err != nil {
-			s.logger.Debug("CONFIG_STARTUP: peer did not serve its config", "peer", a.id, "error", a.err)
+			s.logger.Debug("CONFIG_STARTUP: peer did not serve its config", "peer", a.from, "error", a.err)
 			continue
 		}
 		reachable++
@@ -455,7 +464,7 @@ func (s *Server) syncConfigAtStartup() {
 			newest = a
 		}
 		if !held.isEmpty() && configIsNewer(held, a.stamp) {
-			behind = append(behind, a.id)
+			behind = append(behind, a.from)
 		}
 	}
 	sort.Strings(behind)
@@ -468,13 +477,13 @@ func (s *Server) syncConfigAtStartup() {
 	}
 
 	if newest.payload != nil {
-		if err := s.applyPulledConfig(newest.id, newest.payload); err != nil {
+		if err := s.applyPulledConfig(newest.from, newest.payload); err != nil {
 			s.logger.Warn("CONFIG_STARTUP: could not adopt the newer config a peer holds; "+
-				"proceeding on the config held", "peer", newest.id,
+				"proceeding on the config held", "peer", newest.from,
 				"peerVersion", newest.stamp.version, "version", held.version, "error", err)
 		} else {
 			s.logger.Info("CONFIG_STARTUP: adopted a peer's newer config",
-				"peer", newest.id, "version", newest.stamp.version, "origin", newest.stamp.origin,
+				"peer", newest.from, "version", newest.stamp.version, "origin", newest.stamp.origin,
 				"wasVersion", held.version)
 		}
 	} else {
