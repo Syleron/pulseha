@@ -1,6 +1,6 @@
 # A node that was away gives way
 
-**Status: accepted, built, verified on real daemons with a Docker rig (2026-12-28).**
+**Status: accepted, built, verified on real daemons with a Docker rig and on four lab nodes (2026-12-28).**
 
 A node whose daemon stands still (a suspended VM, a stopped process, a machine that hangs) answers
 nobody. After `fo_limit` the others take its addresses over, but the node itself still has them up.
