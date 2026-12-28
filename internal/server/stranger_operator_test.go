@@ -11,6 +11,7 @@ import (
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/rpc"
+	"google.golang.org/grpc"
 )
 
 type probeFunc = func(iface, ip string) (string, bool, error)
@@ -43,7 +44,8 @@ func newResetMemberCluster(t *testing.T, mode string, a, b membership.Claim, her
 		}
 	}
 	s.probeAddedIP, peer.probeAddedIP = here, there
-	setVoterAddress(t, s, "b", serveVoter(t, peer))
+	// A call that b is still handling saves its config, after the path above is put back.
+	setVoterAddress(t, s, "b", serveVoterWith(t, peer, grpc.WaitForHandlers(true)))
 	if reset {
 		putResetNodeAt(t, s, "c", "c-reset", resetPlaintext)
 	}
