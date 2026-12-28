@@ -137,6 +137,11 @@ type Member struct {
 	// promoted past (GitHub #265). Written only by setStatusLocked, under mu.
 	activeSince time.Time
 
+	// saidActive is whether this member has itself said it is Active since then, and
+	// deniedAt when it was first asked and said it is not; see deniesActiveLocked.
+	saidActive bool
+	deniedAt   time.Time
+
 	// witness is this member's role, copied from its config entry, and it is
 	// what keeps a Witness out of every decision whatever its status says. A
 	// Witness that is down is StatusUnknown, which several decision paths still
@@ -157,8 +162,34 @@ func (m *Member) setStatusLocked(s MemberStatus) {
 	s = m.admitLocked(s)
 	if s == StatusActive && m.Status != StatusActive {
 		m.activeSince = time.Now()
+		m.saidActive, m.deniedAt = false, time.Time{}
 	}
 	m.Status = s
+}
+
+// deniesActiveLocked takes in the role this member gave when it was asked at asked, and reports
+// whether it is recorded as Active and is not.
+//
+// Its word is final once it has said it is Active: it has stopped being so, or has been
+// restarted. Until then it may be on its way. A node that sends a promotion records the target
+// as Active when the target accepts it, and the target says Passive until it has made sure of
+// the previous Active, so it is given patience to get there. The caller holds m.mu.
+func (m *Member) deniesActiveLocked(role MemberStatus, asked time.Time, patience time.Duration) bool {
+	if m.Status != StatusActive || asked.Before(m.activeSince) {
+		return false
+	}
+	switch role {
+	case StatusActive:
+		m.saidActive, m.deniedAt = true, time.Time{}
+		return false
+	case StatusPassive, StatusMaintenance:
+	default:
+		return false
+	}
+	if m.deniedAt.IsZero() {
+		m.deniedAt = asked
+	}
+	return m.saidActive || asked.Sub(m.deniedAt) >= patience
 }
 
 // ActiveSince returns when this member last became Active; see activeSince.
