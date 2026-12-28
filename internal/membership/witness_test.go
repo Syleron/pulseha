@@ -176,7 +176,7 @@ func TestAWitnessThatAnswersIsReadAsTheWitness(t *testing.T) {
 		Success: true, ClusterToken: "token-a", NodeId: peer.ID,
 		Status: rpc.MemberStatusEnum_MEMBER_STATUS_WITNESS,
 	})
-	if verdict, role := h.probeClusterMembership(peer); verdict != membershipConfirmed || role != StatusWitness {
+	if verdict, role, _ := h.probeClusterMembership(peer); verdict != membershipConfirmed || role != StatusWitness {
 		t.Errorf("probe = %s, %s; want confirmed, Witness", verdict, StatusToString(role))
 	}
 }

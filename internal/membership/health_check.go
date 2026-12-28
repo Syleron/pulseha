@@ -388,6 +388,7 @@ func (h *HealthChecker) performHealthChecks() {
 	// acquisition inside another lock is the trade that has to be checked, and this
 	// is the site where it was not.
 	passCfg := h.members.Config()
+	activePatience := demotionTimeoutForGroups(passCfg)
 	if memberCount == 0 {
 		// Use a field to print the "no members" message only once to the logs.
 		if !h.loggedNoMembers {
@@ -442,6 +443,7 @@ func (h *HealthChecker) performHealthChecks() {
 		// Store previous state for change detection
 		member.mu.Lock()
 		wasUnknown := member.Status == StatusUnknown
+		unconfirmed := member.Status == StatusActive && !member.saidActive
 		member.mu.Unlock()
 
 		// Check node connectivity. Every 5th cycle we do a full cluster-membership gRPC
@@ -469,7 +471,11 @@ func (h *HealthChecker) performHealthChecks() {
 		// Gated on the dial so a down peer stays on the cheap path: the deep
 		// check's 2s deadline holds up the end of the pass. A peer the last deep
 		// check rejected or could not resolve already has its own handling below.
-		askRole := !deep && wasUnknown && passCfg != nil && passCfg.Pulse.Mode == "active-passive" &&
+		//
+		// So is one recorded as Active that has not said so itself. If its daemon is
+		// restarted before it has, that looks like a promotion that is still under way,
+		// and nobody can be elected for as long as that is given (deniesActiveLocked).
+		askRole := !deep && (wasUnknown || unconfirmed) && passCfg != nil && passCfg.Pulse.Mode == "active-passive" &&
 			!h.membershipCheckFailed[member.ID] && !h.membershipUnresolved[member.ID]
 
 		probing++
@@ -479,6 +485,18 @@ func (h *HealthChecker) performHealthChecks() {
 			probes <- probe
 		}(member)
 	}
+
+	// addStatus adds a member that answered to the display status, and without its latency to
+	// the one that is compared for changes. The caller holds the member's lock.
+	addStatus := func(member *Member) {
+		clusterStatus = append(clusterStatus, fmt.Sprintf("%s(%s/%s)",
+			member.Hostname, member.Latency, StatusToString(member.Status)))
+		clusterStatusForComparison = append(clusterStatusForComparison, fmt.Sprintf("%s(%s)",
+			member.Hostname, StatusToString(member.Status)))
+	}
+
+	// The members that answered, and of those the ones recorded as Active that said they are not.
+	var answered, denied []*Member
 
 	for ; probing > 0; probing-- {
 		probe := <-probes
@@ -577,6 +595,8 @@ func (h *HealthChecker) performHealthChecks() {
 			continue
 		}
 
+		answered = append(answered, member)
+
 		// Node is reachable - update latency once
 		member.Latency = fmt.Sprintf("%.2fms", float64(responseTime.Nanoseconds())/1000000)
 
@@ -603,6 +623,11 @@ func (h *HealthChecker) performHealthChecks() {
 				member.setStatusLocked(reportedRole)
 				statusChanges = append(statusChanges, fmt.Sprintf("%s reports %s after recovery",
 					member.Hostname, StatusToString(reportedRole)))
+				member.saidActive = member.Status == StatusActive
+			} else if member.deniesActiveLocked(reportedRole, probe.asked, activePatience) {
+				member.mu.Unlock()
+				denied = append(denied, member)
+				continue
 			}
 		} else if wasUnknown && autoFailback {
 			member.setStatusLocked(recoveredStatus(mode))
@@ -615,17 +640,24 @@ func (h *HealthChecker) performHealthChecks() {
 				member.Hostname, StatusToString(member.Status)))
 		}
 
-		// Add to display status (with latency for display)
-		clusterStatus = append(clusterStatus, fmt.Sprintf("%s(%s/%s)",
-			member.Hostname, member.Latency, StatusToString(member.Status)))
-
-		// Add to comparison status (without latency for change detection)
-		clusterStatusForComparison = append(clusterStatusForComparison, fmt.Sprintf("%s(%s)",
-			member.Hostname, StatusToString(member.Status)))
-
+		addStatus(member)
 		member.mu.Unlock()
 
 		// Floating IP health checks are disabled; failover decisions are based solely on node health
+	}
+
+	// Last, because what they are recorded as is broadcast below as a decision, and the pass can
+	// have taken seconds since they were asked.
+	if len(denied) > 0 {
+		for _, member := range h.correctDeniedActives(denied, answered, activePatience) {
+			statusChanges = append(statusChanges, fmt.Sprintf("%s was recorded as Active and reports %s",
+				member.Hostname, StatusToString(member.GetStatus())))
+		}
+		for _, member := range denied {
+			member.mu.Lock()
+			addStatus(member)
+			member.mu.Unlock()
+		}
 	}
 
 	// Sort status for consistent comparison (status without latency)
@@ -751,6 +783,56 @@ func (h *HealthChecker) performHealthChecks() {
 	}
 }
 
+// correctDeniedActives records what members recorded as Active, and that have just denied it, say
+// they are, and returns those it did that for.
+//
+// Such a member's daemon was replaced before anybody missed it, and its peers had asked the old
+// one. That has to be put right here: a known Active refuses every election, and the member's own
+// broadcasts are ignored while they are at an epoch its peers already have, under another leader.
+//
+// The record is broadcast at the next epoch, with that of everybody else, and demotes any node
+// that has become Active and is not recorded as such yet. So everybody that answered in this pass
+// is asked again, at once, and nothing is done if there is such a node: it is serving, and its own
+// broadcast normally corrects this too. One that no longer answers may be such a node, busy taking
+// the group over; that holds this up until the next full check has it recorded as Unknown. Nor is
+// anything done for a member that is part of a handoff, whose previous Active is Passive on
+// purpose (#266).
+func (h *HealthChecker) correctDeniedActives(denied, answered []*Member, patience time.Duration) []*Member {
+	probes := make(chan memberProbe, len(answered))
+	for _, member := range answered {
+		go func(member *Member) { probes <- h.probeMember(member, true, false) }(member)
+	}
+	again := make(map[*Member]memberProbe, len(answered))
+	maybeElected := false
+	for range answered {
+		probe := <-probes
+		again[probe.member] = probe
+		// Silence, not a missing role: older builds answer without one, every time.
+		if (probe.role == StatusActive || !probe.reachable && !probe.member.IsWitness()) &&
+			probe.member.GetStatus() != StatusActive {
+			maybeElected = true
+		}
+	}
+	if maybeElected {
+		return nil
+	}
+
+	var corrected []*Member
+	for _, member := range denied {
+		probe := again[member]
+		if !probe.reachable || probe.handoffTo != "" {
+			continue
+		}
+		member.mu.Lock()
+		if member.deniesActiveLocked(probe.role, probe.asked, patience) {
+			member.setClaimLocked(Claim{Status: probe.role})
+			corrected = append(corrected, member)
+		}
+		member.mu.Unlock()
+	}
+	return corrected
+}
+
 // memberProbe is what one health check of one peer found.
 type memberProbe struct {
 	member *Member
@@ -758,11 +840,13 @@ type memberProbe struct {
 	wasUnknown bool
 	// deep is whether the peer was asked about its cluster, not only dialled;
 	// verdict and role are its answer, and mean nothing otherwise.
-	deep      bool
-	verdict   membershipVerdict
-	role      MemberStatus
+	deep    bool
+	verdict membershipVerdict
+	role    MemberStatus
+	// handoffTo is the target of a handoff the peer says it is part of; empty when none.
+	handoffTo string
 	reachable bool
-	at        time.Time // when the check finished
+	asked, at time.Time // when the check started and finished
 	took      time.Duration
 }
 
@@ -774,7 +858,7 @@ type memberProbe struct {
 // answer means for the membership latches is for the pass to decide.
 func (h *HealthChecker) probeMember(member *Member, deep, askRole bool) memberProbe {
 	start := time.Now()
-	probe := memberProbe{member: member, deep: deep, role: StatusUnknown}
+	probe := memberProbe{member: member, deep: deep, role: StatusUnknown, asked: start}
 
 	if !deep {
 		h.logger.Debugf("About to check connectivity for %s (IP:%s Port:%s)", member.Hostname, member.IP, member.Port)
@@ -786,7 +870,7 @@ func (h *HealthChecker) probeMember(member *Member, deep, askRole bool) memberPr
 	}
 	if probe.deep {
 		h.logger.Debugf("About to deep-check cluster membership for %s (IP:%s Port:%s)", member.Hostname, member.IP, member.Port)
-		probe.verdict, probe.role = h.membershipOf(member)
+		probe.verdict, probe.role, probe.handoffTo = h.membershipOf(member)
 		if probe.verdict == membershipConfirmed && probe.role != StatusUnknown {
 			member.ObserveRole(probe.role, time.Now())
 		}
@@ -1100,10 +1184,16 @@ func (h *HealthChecker) localIsWitness() bool {
 // makePassiveTimeout bounds a demotion issued by the consolidation invariant,
 // sized to the group it makes the target release.
 func (h *HealthChecker) makePassiveTimeout() time.Duration {
-	cfg := h.members.Config()
+	return demotionTimeoutForGroups(h.members.Config())
+}
+
+// demotionTimeoutForGroups is DemotionTimeoutFor every address in cfg.
+func demotionTimeoutForGroups(cfg *config.Config) time.Duration {
 	if cfg == nil {
 		return DemotionTimeoutFor(0)
 	}
+	cfg.Lock()
+	defer cfg.Unlock()
 	total := 0
 	for _, ips := range cfg.Groups {
 		total += len(ips)
@@ -2227,9 +2317,10 @@ func (h *HealthChecker) findActiveNode() *Member {
 // rejects the token, or is running in a different cluster.
 // membershipOf runs the deep membership check, through the test seam when one
 // is installed.
-func (h *HealthChecker) membershipOf(member *Member) (membershipVerdict, MemberStatus) {
+func (h *HealthChecker) membershipOf(member *Member) (verdict membershipVerdict, role MemberStatus, handoffTo string) {
 	if h.deepCheck != nil {
-		return h.deepCheck(member)
+		verdict, role = h.deepCheck(member)
+		return verdict, role, ""
 	}
 	return h.probeClusterMembership(member)
 }
@@ -2276,31 +2367,31 @@ func (v membershipVerdict) String() string {
 }
 
 func (h *HealthChecker) checkClusterMembership(member *Member) membershipVerdict {
-	verdict, _ := h.probeClusterMembership(member)
+	verdict, _, _ := h.probeClusterMembership(member)
 	return verdict
 }
 
-func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdict, MemberStatus) {
+func (h *HealthChecker) probeClusterMembership(member *Member) (verdict membershipVerdict, role MemberStatus, handoffTo string) {
 	if member.IP == "" || member.Port == "" {
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 
 	cfg := h.members.Config()
 	if cfg == nil {
 		h.logger.Warn("checkClusterMembership: no config")
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 	localToken := cfg.Pulse.ClusterToken
 	localNodeID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
 		h.logger.Warnf("checkClusterMembership: failed to get local node ID: %v", err)
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 
 	remoteClient, err := client.New()
 	if err != nil {
 		h.logger.Warnf("checkClusterMembership: failed to create client: %v", err)
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 	defer remoteClient.Close()
 
@@ -2308,13 +2399,13 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 	if err != nil {
 		h.logger.Warnf("checkClusterMembership: failed to build TLS credentials for %s: %v",
 			member.Hostname, err)
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 	h.members.intercept(remoteClient, func() *config.Config { return cfg })
 	if err := remoteClient.Connect(member.IP, member.Port, creds); err != nil {
 		h.logger.Warnf("checkClusterMembership: failed to connect to %s (%s:%s): %v",
 			member.Hostname, member.IP, member.Port, err)
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2329,7 +2420,7 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 		// Unavailable from a dead one are indistinguishable here, and neither is
 		// a statement about which cluster the peer belongs to.
 		h.logger.Warnf("checkClusterMembership: gRPC call to %s failed: %v", member.Hostname, err)
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 
 	// A peer echoing the token this node has just retired is a member that has
@@ -2343,7 +2434,7 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 		h.members.IsRetiredClusterToken(resp.ClusterToken, time.Now()) {
 		h.logger.Infof("checkClusterMembership: %s still holds the cluster token this node replaced; "+
 			"waiting for the new one to reach it", member.Hostname)
-		return membershipUnverified, StatusUnknown
+		return membershipUnverified, StatusUnknown, ""
 	}
 
 	if !resp.Success {
@@ -2351,17 +2442,17 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 		// which on an appliance whose node id is re-minted by `lbcli setup` is a
 		// real and asymmetric condition worth latching.
 		h.logger.Warnf("checkClusterMembership: %s rejected membership check: %s", member.Hostname, resp.Message)
-		return membershipRejected, StatusUnknown
+		return membershipRejected, StatusUnknown, ""
 	}
 
 	// Verify the remote node echoes a matching token (detects split-cluster scenarios)
 	if localToken != "" && resp.ClusterToken != "" && resp.ClusterToken != localToken {
 		h.logger.Warnf("checkClusterMembership: %s is in a different cluster (token mismatch)", member.Hostname)
-		return membershipRejected, StatusUnknown
+		return membershipRejected, StatusUnknown, ""
 	}
 
 	// Missing identity/role (old binaries) cannot authorize a role transition.
-	role := StatusUnknown
+	role = StatusUnknown
 	if resp.NodeId == member.ID {
 		switch resp.Status {
 		case rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE:
@@ -2379,7 +2470,7 @@ func (h *HealthChecker) probeClusterMembership(member *Member) (membershipVerdic
 			role = StatusWitness
 		}
 	}
-	return membershipConfirmed, role
+	return membershipConfirmed, role, resp.HandoffTo
 }
 
 // checkNodeConnectivity verifies basic node connectivity
