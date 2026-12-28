@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"slices"
@@ -59,6 +60,9 @@ type ServerReference interface {
 	GetClusterEpoch() int64
 	BroadcastClusterState(memberStates map[string]MemberStatus, epoch int64, leaderID string,
 		leases map[string]string) error
+	// The same for what a health check has seen, which does not change a role that the
+	// node it is about has only just taken
+	BroadcastObservedStates(memberStates map[string]MemberStatus, epoch int64, leaderID string) error
 	// Leader getters for lease-based failover
 	GetLeaderID() string
 	GetLeaderLeaseUntil() time.Time
@@ -577,8 +581,7 @@ func (h *HealthChecker) performHealthChecks() {
 						states[id] = m.Status
 						m.mu.Unlock()
 					}
-					_ = h.server.BroadcastClusterState(states, h.server.GetClusterEpoch()+1, h.getCurrentLeaderID(),
-						nil)
+					_ = h.server.BroadcastObservedStates(states, h.server.GetClusterEpoch()+1, h.getCurrentLeaderID())
 					putMemberStatusMap(states)
 					h.lastLeaderBroadcast = time.Now()
 				}
@@ -681,7 +684,7 @@ func (h *HealthChecker) performHealthChecks() {
 				states[id] = m.Status
 				m.mu.Unlock()
 			}
-			_ = h.server.BroadcastClusterState(states, h.server.GetClusterEpoch()+1, h.getCurrentLeaderID(), nil)
+			_ = h.server.BroadcastObservedStates(states, h.server.GetClusterEpoch()+1, h.getCurrentLeaderID())
 			putMemberStatusMap(states)
 			h.lastLeaderBroadcast = time.Now()
 			h.logger.Debug("HEALTH_CHECK: Cluster state broadcast completed")
@@ -716,7 +719,7 @@ func (h *HealthChecker) performHealthChecks() {
 			// coordinator assigned IPs to a node, the node went Active, a peer's next
 			// nudge demoted it at a higher epoch, its IPs were stripped, and the
 			// coordinator assigned them again ~3s later (docs/TEST-PLAN.md defect #2).
-			_ = h.server.BroadcastClusterState(states, h.server.GetClusterEpoch(), h.getCurrentLeaderID(), nil)
+			_ = h.server.BroadcastObservedStates(states, h.server.GetClusterEpoch(), h.getCurrentLeaderID())
 			putMemberStatusMap(states)
 			h.logger.Debug("HEALTH_CHECK: Heartbeat convergence broadcast completed")
 		}
@@ -1369,7 +1372,19 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 		return false
 	}
 
-	target := ConsolidationTarget(members, h.server.GetLeaderID())
+	// A record can be behind: the node that has just handed the group over is still down as
+	// Active here when the one it went to says so. Going by that would take it straight back.
+	denies := h.activesThatDenyIt(actives)
+	if len(actives)-len(denies) < 2 {
+		h.logger.Infof("ACTIVE_CHECK: %d nodes are recorded as Active and %d of them say they are not; nothing to consolidate",
+			len(actives), len(denies))
+		return false
+	}
+	actives = slices.DeleteFunc(actives, func(m *Member) bool { return denies[m.ID] })
+	eligible := maps.Clone(members)
+	maps.DeleteFunc(eligible, func(id string, _ *Member) bool { return denies[id] })
+
+	target := ConsolidationTarget(eligible, h.server.GetLeaderID())
 	if target == nil {
 		h.logger.Error("ACTIVE_CHECK: no eligible node to consolidate floating IPs onto")
 		return false
@@ -1456,6 +1471,28 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 	putMemberStatusMap(states)
 
 	return true
+}
+
+// activesThatDenyIt asks the members that are recorded as Active, all at once, and returns the
+// ids of those that answer that they are Passive or in maintenance. One that does not answer, or
+// does not say, may well be serving and is not among them.
+func (h *HealthChecker) activesThatDenyIt(actives []*Member) map[string]bool {
+	probes := make(chan memberProbe, len(actives))
+	asked := 0
+	for _, member := range actives {
+		if member.IsLocal() {
+			continue
+		}
+		asked++
+		go func(member *Member) { probes <- h.probeMember(member, true, false) }(member)
+	}
+	denies := make(map[string]bool)
+	for range asked {
+		if probe := <-probes; probe.role == StatusPassive || probe.role == StatusMaintenance {
+			denies[probe.member.ID] = true
+		}
+	}
+	return denies
 }
 
 // viewStableCycles is how many consecutive unchanged health-check cycles a node

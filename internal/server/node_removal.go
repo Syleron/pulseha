@@ -298,7 +298,7 @@ func (s *Server) removeNode(ctx context.Context, id string, drain, force bool) *
 	for member, m := range s.memberList.MembersSnapshot() {
 		states[member] = m.GetStatus()
 	}
-	_ = s.broadcastNextEpoch(states)
+	_ = s.broadcastObservedNextEpoch(states)
 	putStatusMap(states)
 
 	var missed []string

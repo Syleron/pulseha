@@ -168,6 +168,9 @@ type Server struct {
 	// handoffGuard.
 	handoff handoffGuard
 
+	// ownRole is when this node was last promoted or demoted. See ownRole.
+	ownRole ownRole
+
 	pulselock.RWMutex
 	config      *config.Config
 	logger      *log.Logger
@@ -870,7 +873,7 @@ func (s *Server) Stop() {
 				states[id] = m.GetStatus()
 			}
 		}
-		_ = s.BroadcastClusterState(states, s.GetClusterEpoch()+1, "", nil)
+		_ = s.BroadcastObservedStates(states, s.GetClusterEpoch()+1, "")
 		putStatusMap(states)
 	}()
 
@@ -1431,7 +1434,7 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 		for id, m := range membersSnapshot {
 			states[id] = m.GetStatus()
 		}
-		_ = s.broadcastNextEpoch(states)
+		_ = s.broadcastObservedNextEpoch(states)
 		putStatusMap(states)
 	}()
 
@@ -2338,6 +2341,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 	// Step 2: Promote target node
 	if member.IsLocal() {
 		s.logger.Info("PROMOTE_ASYNC: Promoting local node to Active", "node_id", targetNodeID)
+		s.noteOwnRole()
 		if err := member.MakeActive(ips); err != nil {
 			s.logger.Error("PROMOTE_ASYNC: Failed to promote local node",
 				"node_id", targetNodeID,
@@ -2555,6 +2559,7 @@ func (s *Server) MakePassive(ctx context.Context, req *rpc.MakePassiveRequest) (
 
 		// Passive with nothing claimed: a demoted node must not go on telling
 		// peers it holds addresses it has given up.
+		s.noteOwnRole()
 		member.SetClaim(membership.Claim{Status: membership.StatusPassive})
 		if req.HandoffTo != "" {
 			s.noteDemotedForHandoff(req.HandoffTo)
@@ -5553,6 +5558,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		incomingMemberStates map[string]membership.MemberStatus
 		incomingEpoch        int64
 		incomingLeaderID     string
+		observed             bool // see BroadcastObservedStates
 		senderID             string
 		senderActiveIPs      []string
 		incomingStamp        configStamp
@@ -5578,6 +5584,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			ConfigOrigin    string            `json:"config_origin"`
 			ConfigHash      string            `json:"config_hash"`
 			RepairFor       string            `json:"repair_for"`
+			Observed        bool              `json:"observed"`
 
 			Removed []config.RemovedNode `json:"removed_nodes"`
 		}
@@ -5593,6 +5600,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 				incomingEpoch = *e.Epoch
 			}
 			incomingLeaderID = e.LeaderID
+			observed = e.Observed
 			senderID = e.SenderID
 			senderActiveIPs = e.SenderActiveIPs
 			incomingConfigHash = e.ConfigHash
@@ -6265,6 +6273,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			// mid-bring-up and fails the handoff (#266). Only this node's own final
 			// broadcast, or the end of the handoff window, settles its role.
 			receivingHandoff := s.receivingHandoff(syncLocalID)
+			roleIsNew := observed && statesCfg.Pulse.Mode == "active-passive" && s.ownRoleIsNewerThan(s.demotionTimeout())
 
 			for id, st := range incomingMemberStates {
 				m := s.memberList.GetMemberByID(id)
@@ -6348,6 +6357,17 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 							if st == membership.StatusMaintenance {
 								s.logger.Debug("CONFIG_SYNC: Rejected stale maintenance status from peer; local config shows not in maintenance", "node_id", id)
 								return current, false
+							}
+						}
+						if st != current.Status {
+							if roleIsNew {
+								s.logger.Info("CONFIG_SYNC: Ignoring what a peer last saw this node as; its role has just changed",
+									"local", membership.StatusToString(current.Status),
+									"peer_claims", membership.StatusToString(st), "epoch", incomingEpoch)
+								return current, false
+							}
+							if !observed {
+								s.noteOwnRole()
 							}
 						}
 					}
@@ -6764,7 +6784,7 @@ func (s *Server) setMaintenanceRemote(ctx context.Context, targetID string, enab
 	for id, m := range s.memberList.MembersSnapshot() {
 		states[id] = m.GetStatus()
 	}
-	_ = s.broadcastNextEpoch(states)
+	_ = s.broadcastObservedNextEpoch(states)
 	putStatusMap(states)
 
 	return resp, nil
@@ -6907,7 +6927,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 		for id, m := range s.memberList.MembersSnapshot() {
 			states[id] = m.GetStatus()
 		}
-		_ = s.broadcastNextEpoch(states)
+		_ = s.broadcastObservedNextEpoch(states)
 		putStatusMap(states)
 
 		s.logger.Info("Node entered maintenance mode")
@@ -6924,7 +6944,7 @@ func (s *Server) setMaintenanceLocal(ctx context.Context, localID string, enable
 	for id, m := range s.memberList.MembersSnapshot() {
 		states[id] = m.GetStatus()
 	}
-	_ = s.broadcastNextEpoch(states)
+	_ = s.broadcastObservedNextEpoch(states)
 	putStatusMap(states)
 
 	s.logger.Info("Node exited maintenance mode")
@@ -7871,7 +7891,7 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 			s.logger.Warn("INITIATE_JOIN: voting state unavailable; this node cannot vote", "error", err)
 		}
 	}
-	_ = s.broadcastNextEpoch(states)
+	_ = s.broadcastObservedNextEpoch(states)
 
 	return &rpc.InitiateJoinResponse{Success: true, Message: "join initiated"}, nil
 }
@@ -8303,8 +8323,14 @@ func (s *Server) closePeerClients() {
 	s.peerClients = make(map[string]*client.Client)
 }
 
-// BroadcastClusterState broadcasts member states and convergence metadata to peers via ConfigSync
+// BroadcastClusterState broadcasts member states and convergence metadata to peers via ConfigSync.
+// The states are a decision: a peer takes on the role it is given at a new epoch. For what this
+// node has only seen, see BroadcastObservedStates.
 func (s *Server) BroadcastClusterState(memberStates map[string]membership.MemberStatus, epoch int64, leaderID string, leases map[string]string) error {
+	return s.broadcastStates(memberStates, epoch, leaderID, leases, false)
+}
+
+func (s *Server) broadcastStates(memberStates map[string]membership.MemberStatus, epoch int64, leaderID string, leases map[string]string, observed bool) error {
 	// The Witness does not broadcast states: it never decides anyone's, and
 	// relaying them is how a cut-off node came to act on its peer's (ADR-0008).
 	// Receivers ignore them anyway; not sending them saves the traffic.
@@ -8335,6 +8361,9 @@ func (s *Server) BroadcastClusterState(memberStates map[string]membership.Member
 	payload["leader_id"] = leaderID
 	if leases != nil {
 		payload["leases"] = leases
+	}
+	if observed {
+		payload["observed"] = true
 	}
 
 	// The envelope is what makes divergence detectable in seconds rather than
