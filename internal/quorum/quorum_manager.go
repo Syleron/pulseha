@@ -506,16 +506,16 @@ func (q *QuorumManager) storeCompactHistoryLocked(session *VotingSession) {
 // manageHistoryMemoryLocked keeps memory usage reasonable
 func (q *QuorumManager) manageHistoryMemoryLocked() {
 	// Keep only recent full sessions (for debugging)
-	if len(q.sessionHistory) > 10 {
-		// Remove oldest entries, keep newest 10
-		count := 0
-		for sessionID := range q.sessionHistory {
-			if count >= len(q.sessionHistory)-10 {
-				break
+	for len(q.sessionHistory) > 10 {
+		// The oldest, not whichever the map gives first: that can be the one that has just
+		// finished, and its result is only read after this.
+		oldest := ""
+		for id, session := range q.sessionHistory {
+			if oldest == "" || session.Result.CompletedAt.Before(q.sessionHistory[oldest].Result.CompletedAt) {
+				oldest = id
 			}
-			delete(q.sessionHistory, sessionID)
-			count++
 		}
+		delete(q.sessionHistory, oldest)
 	}
 
 	// Limit compact history size (each entry is only ~16 bytes)
