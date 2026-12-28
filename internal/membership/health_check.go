@@ -790,21 +790,27 @@ func (h *HealthChecker) performHealthChecks() {
 // The record is broadcast at the next epoch, with that of everybody else, and demotes any node
 // that has become Active and is not recorded as such yet. So everybody that answered in this pass
 // is asked again, at once, and nothing is done if there is such a node: it is serving, and its own
-// broadcast normally corrects this too. Nor is anything done for a member that is part of a
-// handoff, whose previous Active is Passive on purpose (#266).
+// broadcast normally corrects this too. One that no longer answers may be such a node, busy taking
+// the group over; that holds this up until the next full check has it recorded as Unknown. Nor is
+// anything done for a member that is part of a handoff, whose previous Active is Passive on
+// purpose (#266).
 func (h *HealthChecker) correctDeniedActives(denied, answered []*Member, patience time.Duration) []*Member {
 	probes := make(chan memberProbe, len(answered))
 	for _, member := range answered {
 		go func(member *Member) { probes <- h.probeMember(member, true, false) }(member)
 	}
 	again := make(map[*Member]memberProbe, len(answered))
-	elected := false
+	maybeElected := false
 	for range answered {
 		probe := <-probes
 		again[probe.member] = probe
-		elected = elected || probe.role == StatusActive && probe.member.GetStatus() != StatusActive
+		// Silence, not a missing role: older builds answer without one, every time.
+		if (probe.role == StatusActive || !probe.reachable && !probe.member.IsWitness()) &&
+			probe.member.GetStatus() != StatusActive {
+			maybeElected = true
+		}
 	}
-	if elected {
+	if maybeElected {
 		return nil
 	}
 

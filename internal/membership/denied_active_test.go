@@ -380,3 +380,62 @@ func TestADenialThatCannotBeRepeatedIsNotActedOn(t *testing.T) {
 		}
 	}
 }
+
+// A node that has just been elected can be too busy with the group's addresses to answer again.
+func TestADenialWaitsForAMemberThatNoLongerAnswers(t *testing.T) {
+	h, peer, next := newDeniedActiveTrio(t)
+	next.SetStatus(StatusPassive)
+	peer.SetStatus(StatusActive)
+	peer.mu.Lock()
+	peer.saidActive = true
+	peer.mu.Unlock()
+	stub := &stubServer{members: h.members}
+	h.server = stub
+	h.performHealthChecks() // as recorded, before either is asked
+	stub.broadcastStates = nil
+	var asked atomic.Int32
+	silent := true
+	h.deepCheck = func(m *Member) (membershipVerdict, MemberStatus) {
+		if m == next && silent && asked.Add(1) > 1 {
+			return membershipUnverified, StatusUnknown
+		}
+		return membershipConfirmed, StatusPassive
+	}
+	deepCycle(h)
+	if got := peer.GetStatus(); got != StatusActive || stub.broadcastStates != nil {
+		t.Errorf("recorded as %v, broadcast %v; %s may have been elected", got, stub.broadcastStates, next.ID)
+	}
+
+	// Recorded as Unknown by the next full check, it holds nothing up any more.
+	deepCycle(h)
+	if got := peer.GetStatus(); got != StatusPassive {
+		t.Errorf("recorded as %v with %s recorded as %v, want Passive", got, next.ID, next.GetStatus())
+	}
+}
+
+// Neither holds the correction up, however often it is asked: an older build does not say what it
+// is, and a Witness cannot be elected.
+func TestADenialDoesNotWaitForAMemberThatCannotSay(t *testing.T) {
+	for _, witness := range []bool{false, true} {
+		h, peer, next := newDeniedActiveTrio(t)
+		next.setWitness(witness)
+		peer.SetStatus(StatusActive)
+		peer.mu.Lock()
+		peer.saidActive = true
+		peer.mu.Unlock()
+		var asked atomic.Int32
+		h.deepCheck = func(m *Member) (membershipVerdict, MemberStatus) {
+			if m == next && witness && asked.Add(1) > 1 {
+				return membershipUnverified, StatusUnknown
+			}
+			if m == next {
+				return membershipConfirmed, StatusUnknown
+			}
+			return membershipConfirmed, StatusPassive
+		}
+		deepCycle(h)
+		if got := peer.GetStatus(); got != StatusPassive {
+			t.Errorf("witness %v: recorded as %v, want Passive", witness, got)
+		}
+	}
+}
