@@ -139,9 +139,17 @@ func (s *Server) configIsCurrent() bool {
 // Before the lock, and it has to be: the pull it waits on applies the peer's
 // config through ConfigSync, which takes s.Lock() itself.
 //
+// It waits first for addresses this node is sharing out as the coordinator. See
+// MemberList.AwaitPlacement.
+//
 // A Server built as a literal -- every test in this package -- has a nil
 // channel here and is current, so the gate is inert where nothing has shut it.
 func (s *Server) awaitConfigCurrent(ctx context.Context) error {
+	if s.memberList != nil {
+		if err := s.memberList.AwaitPlacement(ctx); err != nil {
+			return err
+		}
+	}
 	s.currency.mu.Lock()
 	stale, reason := s.currency.stale, s.currency.reason
 	s.currency.mu.Unlock()

@@ -30,7 +30,7 @@ func newAATestMember(id, hostname string, status MemberStatus, ips []string) *Me
 func newAATestMemberList(cfg *config.Config, members ...*Member) *MemberList {
 	ml := NewMemberList(cfg, log.New(io.Discard))
 	for _, m := range members {
-		m.config = cfg
+		m.config.Store(cfg)
 		ml.Members[m.ID] = m
 	}
 	return ml

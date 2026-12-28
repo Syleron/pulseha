@@ -31,7 +31,7 @@ func TestAPlanIsNotCarriedOutWhereItNoLongerHolds(t *testing.T) {
 			}
 
 			tc.meanwhile(ml)
-			err := ml.Place(plan)
+			err := ml.Place(plan, func() {})
 
 			if (err != nil) != tc.refused {
 				t.Errorf("err = %v, want refused %v", err, tc.refused)

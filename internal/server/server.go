@@ -1736,6 +1736,9 @@ func (s *Server) Leave(ctx context.Context, req *rpc.LeaveRequest) (*rpc.LeaveRe
 			s.ipMonitor.Stop()
 		}
 
+		// What it was still sharing out as the coordinator would come up after the drop below.
+		_ = s.memberList.AwaitPlacement(context.Background())
+
 		// Best-effort: drop all configured VIPs on local node directly via network package
 		for iface, ips := range ifaceToIPs {
 			for _, ip := range ips {
@@ -2651,6 +2654,9 @@ func (s *Server) MakePassive(ctx context.Context, req *rpc.MakePassiveRequest) (
 
 	// If local, make passive locally; otherwise forward to remote node and reflect state
 	if member.IsLocal() {
+		if err := s.memberList.AwaitPlacement(ctx); err != nil {
+			return &rpc.MakePassiveResponse{Success: false, Message: err.Error()}, nil
+		}
 		// Becoming Passive means holding none of the cluster's floating IPs, so the drop set is
 		// every group rather than the ones this node is currently assigned. During a mode change
 		// the assignment is rewritten while the addresses are still up, which left this method
@@ -7611,7 +7617,7 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	//
 	// In active-active that expectation is this node's own claim, not the cache
 	// AddExpectedIPs writes: the pass it wakes re-derives the cache from the claim. So
-	// the claim comes first, as it does in Member.AddActiveIPs. Recorded only after the
+	// the claim comes first, as it does in MemberList.Place. Recorded only after the
 	// addresses were up, it lost to that pass every time, and a node given a failed
 	// peer's address took it straight down again.
 	takeBack := s.claimBeforePlacing(normalized)
