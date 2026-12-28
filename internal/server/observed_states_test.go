@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/syleron/pulseha/internal/client"
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/rpc"
@@ -149,31 +150,140 @@ func TestAPeersOldViewDoesNotDemoteANodeThatWasJustPromoted(t *testing.T) {
 	}
 }
 
-// Two nodes pick the same next epoch when they broadcast at the same moment. The old Active refuses
-// what the one had seen, and has to take the rollback of the other all the same.
-func TestARollbackCountsAtTheEpochOfARefusedView(t *testing.T) {
-	s := newDemotedServer(t, "active-passive")
-	next := s.GetClusterEpoch() + 1
-	before := map[string]membership.MemberStatus{"me": membership.StatusActive}
-	if got := hear(t, s, "other", seen, next, before); got != membership.StatusPassive {
-		t.Fatalf("setup: %v by an old view", got)
-	}
-	if got := hear(t, s, "third", decided, next, before); got != membership.StatusActive {
-		t.Errorf("%v after the rollback, at the epoch of a view that was refused", got)
-	}
-	// It is a repeat only now, whoever sends it.
-	if got := hear(t, s, "other", decided, next, map[string]membership.MemberStatus{"me": membership.StatusPassive}); got != membership.StatusActive {
-		t.Errorf("%v: a second decision at the same epoch was taken", got)
+// Two nodes pick the same next epoch when they broadcast at the same moment, and a third may have
+// built on what one of them saw. The old Active refuses all that, and has to take the rollback.
+func TestARollbackCountsBesideARefusedView(t *testing.T) {
+	for name, views := range map[string][]int64{"one": {1}, "two": {1, 2}, "none": nil} {
+		t.Run(name, func(t *testing.T) {
+			s := newDemotedServer(t, "active-passive")
+			held := s.GetClusterEpoch()
+			before := map[string]membership.MemberStatus{"me": membership.StatusActive}
+			for _, ahead := range views {
+				if got := hear(t, s, "other", seen, held+ahead, before); got != membership.StatusPassive {
+					t.Fatalf("setup: %v by an old view", got)
+				}
+			}
+			top := s.GetClusterEpoch()
+			if got := hear(t, s, "third", decided, held+1, before); got != membership.StatusActive {
+				t.Errorf("%v after the rollback, beside views that were refused", got)
+			}
+			if got := s.GetClusterEpoch(); got < top {
+				t.Errorf("epoch went back from %d to %d", top, got)
+			}
+			// It is a repeat only now, whoever sends it.
+			ageOwnRole(s, time.Hour)
+			if got := hear(t, s, "other", decided, held+1, map[string]membership.MemberStatus{"me": membership.StatusPassive}); got != membership.StatusActive {
+				t.Errorf("%v: a second decision at the same epoch was taken", got)
+			}
+		})
 	}
 }
 
-// The same when this node is the one that had broadcast what it saw.
-func TestADecisionCountsAtTheEpochOfThisNodesOwnView(t *testing.T) {
+// A decision that what others saw has overtaken gives a role back, and does nothing else: it may be
+// older than an election.
+func TestALateDecisionOnlyGivesThisNodeItsRoleBack(t *testing.T) {
+	s := newDemotedServer(t, "active-passive")
+	held := s.GetClusterEpoch()
+	s.memberList.GetMemberByID("me").SetStatus(membership.StatusActive)
+	hear(t, s, "other", seen, held+2, map[string]membership.MemberStatus{"other": membership.StatusUnknown})
+	got := hear(t, s, "other", decided, held+1, map[string]membership.MemberStatus{"me": membership.StatusPassive, "other": membership.StatusActive})
+	if other := s.memberList.GetMemberByID("other").GetStatus(); got != membership.StatusActive || other != membership.StatusUnknown {
+		t.Errorf("this node %v and the other %v, by a decision older than what was seen", got, other)
+	}
+}
+
+// An older build does not say, so what it sent may have been the decision.
+func TestAnOlderBuildsEpochCountsAsDecided(t *testing.T) {
 	s := newDemotedServer(t, "active-passive")
 	next := s.GetClusterEpoch() + 1
-	_ = s.BroadcastObservedStates(map[string]membership.MemberStatus{"me": membership.StatusPassive}, next, "me")
-	if got := hear(t, s, "other", decided, next, map[string]membership.MemberStatus{"me": membership.StatusActive}); got != membership.StatusActive {
-		t.Errorf("%v after a decision at the epoch this node had taken for what it saw", got)
+	hear(t, s, "other", unsaid, next, map[string]membership.MemberStatus{"me": membership.StatusActive})
+	if got := hear(t, s, "other", decided, next, map[string]membership.MemberStatus{"me": membership.StatusPassive}); got != membership.StatusActive {
+		t.Errorf("%v: two decisions at one epoch were taken", got)
+	}
+	// And it gets no more weight than before.
+	s = newDemotedServer(t, "active-passive")
+	next = s.GetClusterEpoch() + 1
+	hear(t, s, "other", seen, next, map[string]membership.MemberStatus{"me": membership.StatusActive})
+	if got := hear(t, s, "other", unsaid, next, map[string]membership.MemberStatus{"me": membership.StatusActive}); got != membership.StatusPassive {
+		t.Errorf("%v: a repeat from an older build was taken for a decision", got)
+	}
+}
+
+// The same when this node is the one that had broadcast what it saw, and not when it had decided.
+func TestADecisionCountsAtTheEpochOfThisNodesOwnView(t *testing.T) {
+	for _, own := range []string{seen, decided} {
+		s := newDemotedServer(t, "active-passive")
+		next := s.GetClusterEpoch() + 1
+		roles, want := map[string]membership.MemberStatus{"me": membership.StatusPassive}, membership.StatusActive
+		if own == seen {
+			_ = s.BroadcastObservedStates(roles, next, "me")
+		} else {
+			_ = s.BroadcastClusterState(roles, next, "me", nil)
+			want = membership.StatusPassive
+		}
+		if got := hear(t, s, "other", decided, next, map[string]membership.MemberStatus{"me": membership.StatusActive}); got != want {
+			t.Errorf("%v after a decision at an epoch this node had %s itself, want %v", got, own, want)
+		}
+	}
+}
+
+// A node applies what it broadcasts like anybody else. Its own role can have changed since it put
+// that together.
+func TestANodesOwnDecisionDoesNotChangeItsRole(t *testing.T) {
+	s := newDemotedServer(t, "active-passive")
+	_ = s.BroadcastClusterState(map[string]membership.MemberStatus{"me": membership.StatusActive}, s.GetClusterEpoch()+1, "me", nil)
+	if got := ownRoleOf(s); got != membership.StatusPassive {
+		t.Errorf("%v again, by a broadcast that was put together before the demotion", got)
+	}
+}
+
+// The config of a mode switch goes out twice, and the copy that does not say that its roles were
+// decided can come first. The other one is then a config this node holds already.
+func TestAModeSwitchDemotesANodeWhoseRoleIsNew(t *testing.T) {
+	for name, ahead := range map[string]int64{"at a new epoch": 1, "at the epoch it holds": 0} {
+		t.Run(name, func(t *testing.T) {
+			s := newDemotedServer(t, "active-active")
+			s.memberList.GetMemberByID("me").SetStatus(membership.StatusActive)
+			next := &config.Config{Pulse: s.config.Pulse, Nodes: s.config.Nodes}
+			next.Pulse.Mode = "active-passive"
+			next.Pulse.LocalNode = "other"
+			roles := map[string]membership.MemberStatus{"me": membership.StatusPassive, "other": membership.StatusActive}
+			payload, err := buildFullConfigPayload(next, roles, s.GetClusterEpoch()+ahead, "other", "other", configStamp{version: 99, origin: "other"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp, err := s.ConfigSync(context.Background(), &rpc.ConfigSyncRequest{Config: payload}); err != nil || !resp.Success {
+				t.Fatalf("%+v %v", resp, err)
+			}
+			s.asyncReconfigures.Wait()
+			if got := s.currentConfig().Pulse.Mode; got != "active-passive" {
+				t.Fatalf("setup: still %s", got)
+			}
+			if ahead == 0 { // then it is the next health check of another node that says it
+				hear(t, s, "other", seen, s.GetClusterEpoch()+1, roles)
+			}
+			if got := ownRoleOf(s); got != membership.StatusPassive {
+				t.Errorf("%v after the switch made another node the Active", got)
+			}
+		})
+	}
+}
+
+// The direct copy of it says so.
+func TestTheRolesOfAModeSwitchAreDecided(t *testing.T) {
+	peer, addr := startRecordingPeer(t)
+	sender := newPropagationTestServer(t, addr)
+	sender.broadcastConfigAndStates(map[string]membership.MemberStatus{"local-node": membership.StatusActive}, 7, "local-node")
+	sent := peer.received()
+	if len(sent) == 0 {
+		t.Fatal("nothing was sent")
+	}
+	var envelope struct{ Observed *bool }
+	if err := json.Unmarshal(sent[0], &envelope); err != nil || envelope.Observed == nil || *envelope.Observed {
+		t.Errorf("observed is %v, want false (%v)", envelope.Observed, err)
+	}
+	if sender.takeDecision(7) {
+		t.Error("the node that made the switch would take another decision at the same epoch")
 	}
 }
 
@@ -336,22 +446,18 @@ func TestOnlyTheseDecideRoles(t *testing.T) {
 	}
 }
 
-// Between real servers: c still has a as Active and loses sight of a fourth member, which its
-// health check broadcasts. a has handed the group to b in the meantime.
-func TestAHealthCheckBroadcastDoesNotUndoAHandoff(t *testing.T) {
+// handoffCluster is real servers over loopback, active-passive and without addresses.
+func handoffCluster(t *testing.T, active string, ids ...string) map[string]*Server {
+	t.Helper()
 	servers := map[string]*Server{}
 	addresses := map[string]string{}
-	for _, id := range []string{"a", "b", "c"} {
+	for _, id := range ids {
 		s := newVotingServer(t, id)
 		s.config.Pulse.Mode = "active-passive"
 		s.config.Groups = nil
-		s.config.Nodes["d"] = &config.Node{Hostname: "d", IP: "127.0.0.1", Port: "1"}
-		if err := s.memberList.AddMember("d", "d", "127.0.0.1", "1"); err != nil {
-			t.Fatal(err)
-		}
 		for other, m := range s.memberList.MembersSnapshot() {
 			m.SetStatus(membership.StatusPassive)
-			if other == "a" {
+			if other == active {
 				m.SetStatus(membership.StatusActive)
 			}
 		}
@@ -363,6 +469,71 @@ func TestAHealthCheckBroadcastDoesNotUndoAHandoff(t *testing.T) {
 			setVoterAddress(t, s, id, addr)
 			s.memberList.GetMemberByID(id).SetEndpoint(s.config.Nodes[id].IP, s.config.Nodes[id].Port, id)
 		}
+	}
+	return servers
+}
+
+// A handoff from a to c that fails before c was asked, run on the old Active and on another node.
+func TestAHandoffThatCannotReachItsTargetIsGivenBack(t *testing.T) {
+	for _, by := range []string{"a", "b"} {
+		for name, lose := range map[string]func(*Server){
+			"refused":    func(s *Server) { s.config.Nodes["c"].IP, s.config.Nodes["c"].Port = "127.0.0.1", "1" },
+			"not a node": func(s *Server) { delete(s.config.Nodes, "c") },
+		} {
+			t.Run(by+"/"+name, func(t *testing.T) {
+				servers := handoffCluster(t, "a", "a", "b", "c")
+				lose(servers[by])
+				servers[by].performPromotionAsync("c", nil, false)
+				if a, c := ownRoleOf(servers["a"]), ownRoleOf(servers["c"]); a != membership.StatusActive || c != membership.StatusPassive {
+					t.Errorf("a is %v and c %v after the handoff failed", a, c)
+				}
+			})
+		}
+	}
+}
+
+// The same when a has lost the certificate it needs to call anybody.
+func TestAHandoffThatCannotCallItsTargetIsGivenBack(t *testing.T) {
+	a := handoffCluster(t, "a", "a", "b", "c")["a"]
+	a.config.Pulse.TLSMode = config.TLSModeRequired
+	a.certDir = t.TempDir()
+	if a.dialPeer(&client.Client{}, "127.0.0.1", "1") == nil {
+		t.Fatal("setup: a can still call")
+	}
+	a.performPromotionAsync("c", nil, true)
+	if got := ownRoleOf(a); got != membership.StatusActive {
+		t.Errorf("a is %v after the handoff failed", got)
+	}
+}
+
+// b cannot elect c, and has not heard that a was elected in the meantime.
+func TestAnElectionThatFailsDoesNotDemoteTheNewActive(t *testing.T) {
+	servers := handoffCluster(t, "", "a", "b", "c")
+	a, b := servers["a"], servers["b"]
+	b.config.Nodes["c"].IP, b.config.Nodes["c"].Port = "127.0.0.1", "1"
+	a.performPromotionAsync("a", nil, true)
+	for _, m := range b.memberList.MembersSnapshot() {
+		m.SetStatus(membership.StatusPassive)
+	}
+	if got := ownRoleOf(a); got != membership.StatusActive {
+		t.Fatalf("setup: a is %v after its promotion", got)
+	}
+	b.performPromotionAsync("c", nil, false)
+	if got := ownRoleOf(a); got != membership.StatusActive {
+		t.Errorf("a is %v, by an election of c that failed", got)
+	}
+}
+
+// Between real servers: c still has a as Active and loses sight of a fourth member, which its
+// health check broadcasts. a has handed the group to b in the meantime.
+func TestAHealthCheckBroadcastDoesNotUndoAHandoff(t *testing.T) {
+	servers := handoffCluster(t, "a", "a", "b", "c")
+	for _, s := range servers {
+		s.config.Nodes["d"] = &config.Node{Hostname: "d", IP: "127.0.0.1", Port: "1"}
+		if err := s.memberList.AddMember("d", "d", "127.0.0.1", "1"); err != nil {
+			t.Fatal(err)
+		}
+		s.memberList.GetMemberByID("d").SetStatus(membership.StatusPassive)
 	}
 	a, b, c := servers["a"], servers["b"], servers["c"]
 	if resp, err := b.MakePassive(context.Background(), &rpc.MakePassiveRequest{NodeId: "a", HandoffTo: "b"}); err != nil || !resp.Success {

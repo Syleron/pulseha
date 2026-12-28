@@ -646,8 +646,8 @@ func (h *HealthChecker) performHealthChecks() {
 		// Floating IP health checks are disabled; failover decisions are based solely on node health
 	}
 
-	// Last, because what they are recorded as is broadcast below as a decision, and the pass can
-	// have taken seconds since they were asked.
+	// Last, because what they are recorded as is broadcast below at the next epoch, and the pass
+	// can have taken seconds since they were asked.
 	if len(denied) > 0 {
 		for _, member := range h.correctDeniedActives(denied, answered, activePatience) {
 			statusChanges = append(statusChanges, fmt.Sprintf("%s was recorded as Active and reports %s",
@@ -790,8 +790,9 @@ func (h *HealthChecker) performHealthChecks() {
 // one. That has to be put right here: a known Active refuses every election, and the member's own
 // broadcasts are ignored while they are at an epoch its peers already have, under another leader.
 //
-// The record is broadcast at the next epoch, with that of everybody else, and demotes any node
-// that has become Active and is not recorded as such yet. So everybody that answered in this pass
+// The record is broadcast at the next epoch, with that of everybody else. It demotes a node that
+// has become Active and is not recorded as such yet, unless that node has only just done so and
+// refuses it (ADR-0011), which one on an older build does not. So everybody that answered in this pass
 // is asked again, at once, and nothing is done if there is such a node: it is serving, and its own
 // broadcast normally corrects this too. One that no longer answers may be such a node, busy taking
 // the group over; that holds this up until the next full check has it recorded as Unknown. Nor is
@@ -1468,8 +1469,11 @@ func (h *HealthChecker) enforceSingleActive(members map[string]*Member) bool {
 		states[id] = member.Status
 		member.mu.Unlock()
 	}
-	// This is a decision. A node that was left out would be made Active by what is on record here.
-	maps.Copy(states, denies)
+	// This is a decision, and nothing was decided for a node that was left out: by the record it
+	// would be made Active, and by its answer, which is older, it could be demoted.
+	for id := range denies {
+		delete(states, id)
+	}
 	_ = h.server.BroadcastClusterState(states, h.server.GetClusterEpoch()+1, target.ID, nil)
 	putMemberStatusMap(states)
 

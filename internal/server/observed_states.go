@@ -23,9 +23,9 @@ type ownRole struct {
 	mu    pulselock.Mutex
 	taken time.Time
 
-	// seenEpoch is the epoch this node holds when it only knows it from what somebody
-	// had seen. See decidesOverSeen.
-	seenEpoch int64
+	// decidedEpoch is the newest epoch this node knows from a decision. The one it holds can
+	// be newer, from what somebody had seen. See takeDecision.
+	decidedEpoch int64
 }
 
 // noteOwnRole records that this node takes a role now. Called before the role
@@ -36,22 +36,26 @@ func (s *Server) noteOwnRole() {
 	s.ownRole.mu.Unlock()
 }
 
-// noteSeenEpoch records that this node takes over epoch from a broadcast of what was seen.
-func (s *Server) noteSeenEpoch(epoch int64) {
+// forgetOwnRole makes this node's role one that anybody can correct.
+func (s *Server) forgetOwnRole() {
 	s.ownRole.mu.Lock()
-	s.ownRole.seenEpoch = epoch
+	s.ownRole.taken = time.Time{}
 	s.ownRole.mu.Unlock()
 }
 
-// decidesOverSeen reports whether a decision at epoch still counts although this node holds
-// that epoch already: it does when what it holds was only seen. Two nodes that broadcast at the
-// same moment pick the same next epoch. When a handoff failed and the old Active had just
-// refused what a third node had seen, the rollback came at the same epoch and was taken for a
-// repeat, and nobody was Active until the handoff guard ran out.
-func (s *Server) decidesOverSeen(epoch int64) bool {
+// takeDecision reports whether a decision at epoch is news to this node, and records it. That is
+// not whether the epoch is: nodes that broadcast at the same moment pick the same next epoch, and
+// what one of them had seen may come first. When a handoff failed and the old Active had just
+// refused such a view, the rollback was taken for a repeat, and nobody was Active until the
+// handoff guard ran out.
+func (s *Server) takeDecision(epoch int64) bool {
 	s.ownRole.mu.Lock()
 	defer s.ownRole.mu.Unlock()
-	return epoch != 0 && s.ownRole.seenEpoch == epoch
+	if epoch <= s.ownRole.decidedEpoch {
+		return false
+	}
+	s.ownRole.decidedEpoch = epoch
+	return true
 }
 
 // ownRoleIsNewerThan reports whether this node took its role less than window

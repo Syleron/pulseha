@@ -21,10 +21,11 @@ them, and it took the group back from the node it had been handed to (TEST-PLAN 
 - **A decision at a new epoch is taken**, as before. A handoff that is refused gives the group back
   that way.
 - **At the same epoch, a decision beats what was seen.** Two nodes that broadcast at the same moment
-  pick the same next epoch.
+  pick the same next epoch. When only what was seen is at a newer one, a decision still gives a node
+  its role back, and does nothing else.
 - **After that time, or on a daemon that has only started, what a peer saw at a new epoch is taken too.**
-  A node that missed a decision can still learn of it. A heartbeat repeats an epoch and changes no one's
-  own role, before this rule or after it.
+  A node that missed a decision can still learn of it. A heartbeat repeats an epoch, and changes a
+  node's own role only if that epoch is new to it, as before.
 
 Only the end of a promotion, its rollback, a mode switch, the consolidation of several Actives, and
 placement in active-active are decisions. A health check, a join, a removal, maintenance, an election
@@ -42,10 +43,14 @@ may be serving, and still counts.
 - **The age is asked under the member's lock, not before.** A demotion can come in until then. So the
   time has a lock of its own, which is always taken last.
 - **A refused view still raises the epoch.** This node's next broadcast would otherwise be a repeat to
-  everybody else. That is why it has to remember that the epoch was only seen: without that a rollback
-  at the same epoch was lost, and nobody was Active for 30s.
-- **What is broadcast after a consolidation has the roles the nodes answered with.** It is a decision, and
-  the record would have made a node that denied it Active again.
+  everybody else. That is why it remembers the newest epoch that was decided apart from the one it
+  holds: without that a rollback at the same epoch was lost, and nobody was Active for 30s.
+- **What is broadcast after a consolidation leaves out a node that denied it.** It is a decision. The
+  record would have made that node Active again, and its answer could demote it if it has been promoted
+  since.
+- **A role from before a mode switch does not count as just taken.** The config of the switch goes out
+  twice, once by the broadcaster, which does not know that the roles in it were decided, and the second
+  one to arrive is not read.
 - **Active-passive only.** In active-active the Coordinator's view settles who is Active, and several are.
 - **Silence is not a denial.** A node that is stuck can have all its addresses up.
 
@@ -70,8 +75,9 @@ may be serving, and still counts.
   say (TEST-PLAN #132), and an election follows.
 - **A handoff that fails while the addresses are brought up does not give the group back.** It did not
   before either.
-- **A node that takes a role by mistake keeps it for up to that time** when only broadcasts of what was
-  seen speak against it. A decision still changes it at once.
+- **A node that takes a role by mistake keeps it for that time and until the next new epoch** when only
+  what was seen speaks against it: a view that is refused is a repeat after that. A decision still
+  changes it at once.
 - **Mixed versions.** What an older node sends is taken as before, whichever of the two it is, but the
   role that comes from it does not count as just taken, so the next broadcast can put it right. An older
   node takes everything it is sent for a decision. A handoff is only safe from this once every node is upgraded.

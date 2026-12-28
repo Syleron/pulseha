@@ -2067,15 +2067,19 @@ func (s *Server) restoreMemberStates(originalStates map[string]membership.Member
 	}
 }
 
-// giveBack undoes a promotion that failed after the previous Active was demoted.
+// giveBack undoes a promotion that failed after the previous Active was demoted, if there was one.
 func (s *Server) giveBack(prevActiveID, targetNodeID string, originalStates map[string]membership.MemberStatus) {
-	if prevActiveID != "" && prevActiveID != targetNodeID {
-		if mm := s.memberList.GetMemberByID(prevActiveID); mm != nil {
-			if mm.IsLocal() {
-				s.noteOwnRole()
-			}
-			_ = mm.MakeActive(nil)
+	if prevActiveID == "" || prevActiveID == targetNodeID {
+		// Nobody gave up a role. Another node may have been elected by now.
+		s.restoreMemberStates(originalStates)
+		_ = s.broadcastObservedNextEpoch(originalStates)
+		return
+	}
+	if mm := s.memberList.GetMemberByID(prevActiveID); mm != nil {
+		if mm.IsLocal() {
+			s.noteOwnRole()
 		}
+		_ = mm.MakeActive(nil)
 	}
 	s.restoreMemberStates(originalStates)
 	_ = s.broadcastNextEpoch(originalStates)
@@ -5679,10 +5683,7 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 	// Read under the lock: this runs before the branch below takes it, so a bare
 	// read races the config broadcaster and any concurrent sync.
 	preSyncEpoch := s.GetClusterEpoch()
-	overSeen := decided && incomingEpoch == preSyncEpoch && s.decidesOverSeen(incomingEpoch)
-	if observed && incomingEpoch > preSyncEpoch {
-		s.noteSeenEpoch(incomingEpoch)
-	}
+	preSyncMode := s.currentConfig().Pulse.Mode
 
 	if isFullConfig {
 		// Before the version is looked at, because the answer to a version is an
@@ -6227,6 +6228,13 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		// Skip loadInitialMembers here; members are stable
 	}
 
+	// A mode switch gives everybody a role. The one this node had is not kept against it, whatever
+	// says so: the config goes out twice, once by the broadcaster, which does not know that the
+	// roles in it were decided, and the second one to arrive is not read.
+	if s.currentConfig().Pulse.Mode != preSyncMode {
+		s.forgetOwnRole()
+	}
+
 	// Apply incoming member states if provided
 	if len(incomingMemberStates) > 0 {
 		// Decide whether to apply incoming states based on epoch and leader to avoid cross-over
@@ -6236,18 +6244,24 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 		currentEpoch, currentLeader := s.convergenceMetadata()
 		s.logger.Debug("CONFIG_SYNC: Evaluating incoming member states", "incoming_epoch", incomingEpoch, "current_epoch", currentEpoch,
 			"incoming_leader", incomingLeaderID, "current_leader", currentLeader, "states", incomingMemberStates)
+		newDecision := decided && s.takeDecision(incomingEpoch)
+		// Only what somebody saw is newer than this one. It can still give this node its role back.
+		late := newDecision && incomingEpoch < currentEpoch
 
 		if incomingEpoch > currentEpoch {
 			applyStates = true
 			s.logger.Debug("CONFIG_SYNC: Will apply states (incoming epoch is higher)")
 		} else if incomingEpoch == currentEpoch {
 			// Only accept if leader matches (or no leader set yet)
-			if currentLeader == "" || incomingLeaderID == currentLeader || overSeen {
+			if currentLeader == "" || incomingLeaderID == currentLeader || newDecision {
 				applyStates = true
-				s.logger.Debug("CONFIG_SYNC: Will apply states (same epoch, matching leader)")
+				s.logger.Debug("CONFIG_SYNC: Will apply states (same epoch, matching leader or a decision)")
 			} else {
 				s.logger.Debug("CONFIG_SYNC: Rejecting states (same epoch, different leader)")
 			}
+		} else if late && s.currentConfig().Pulse.Mode == "active-passive" {
+			applyStates = true
+			s.logger.Debug("CONFIG_SYNC: Will apply this node's own role (a decision, and only what was seen is newer)")
 		} else {
 			s.logger.Debug("CONFIG_SYNC: Rejecting states (incoming epoch is lower)")
 		}
@@ -6281,9 +6295,9 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			// heartbeat, which has no authority over what this node knows about itself.
 			// Compared against the epoch held on entry, not currentEpoch: by this
 			// point a higher incoming epoch has already been adopted above.
-			decisive := incomingEpoch > preSyncEpoch || overSeen
-			if decided {
-				s.noteSeenEpoch(0)
+			decisive := incomingEpoch > preSyncEpoch || newDecision
+			if decisive && !observed && !decided {
+				s.takeDecision(incomingEpoch) // an older build does not say, so it may be one
 			}
 			// Peers broadcast what their health checks observe at epoch+1, so the
 			// demoted node's "nobody is Active" arrives as a decisive epoch while
@@ -6295,6 +6309,9 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			roleStaysNewFor := s.demotionTimeout()
 
 			for id, st := range incomingMemberStates {
+				if late && (id != syncLocalID || st != membership.StatusActive) {
+					continue
+				}
 				m := s.memberList.GetMemberByID(id)
 				if m == nil {
 					s.logger.Warn("CONFIG_SYNC: Member not found in member list", "node_id", id)
@@ -8361,9 +8378,11 @@ func (s *Server) broadcastStates(memberStates map[string]membership.MemberStatus
 	s.Lock()
 	if epoch > s.clusterEpoch {
 		s.clusterEpoch = epoch
-		if observed {
-			s.noteSeenEpoch(epoch)
-		}
+	}
+	// Known before this node applies its own broadcast, below, like anybody else's: that says what
+	// it had on record, and its role can have changed since.
+	if !observed {
+		s.takeDecision(epoch)
 	}
 	s.leaderID = leaderID
 	s.publishConvergenceLocked()
@@ -9375,6 +9394,7 @@ func persistedStampAfter(incoming, held configStamp) config.Stamp {
 func (s *Server) broadcastConfigAndStates(states map[string]membership.MemberStatus,
 	epoch int64, leaderID string) {
 
+	s.takeDecision(epoch)
 	s.Lock()
 	localID, _ := s.config.GetLocalNodeUUID()
 	payloadBytes, buildErr := buildConfigPayload(

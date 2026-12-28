@@ -294,9 +294,10 @@ func TestEnforceSingleActive(t *testing.T) {
 			if !h.enforceSingleActive(h.members.Members) || len(stub.demoted) != 1 || stub.demoted[0] != "node-c" {
 				t.Errorf("%v demoted, want node-c: node-d holds more", stub.demoted)
 			}
-			// What is broadcast after it is a decision, and node-b would act on it.
-			if got := stub.broadcastStates["node-b"]; got != role || stub.decided != 1 {
-				t.Errorf("node-b was told that it is %s; it had said %s", StatusToString(got), StatusToString(role))
+			// What is broadcast after it is a decision. The record would make node-b Active, and its
+			// answer would demote it if it has been promoted since.
+			if got, told := stub.broadcastStates["node-b"]; told || stub.decided != 1 {
+				t.Errorf("node-b was told that it is %s, and nothing was decided for it", StatusToString(got))
 			}
 		}
 	})
