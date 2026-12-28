@@ -35,21 +35,27 @@ func TestAMemberWhosePeersHeardItsOldDaemonCanBeElected(t *testing.T) {
 	a := servers["a"]
 	recorded := func(s *Server, of string) membership.MemberStatus { return s.memberList.GetMemberByID(of).GetStatus() }
 
+	// b asks a itself. c only knows it from a broadcast, and has to be corrected by one.
 	a.memberList.GetMemberByID("a").SetStatus(membership.StatusActive) // the old daemon
-	for _, id := range []string{"b", "c"} {
-		h := membership.NewHealthChecker(servers[id].memberList, servers[id].logger)
-		h.Start(20 * time.Millisecond)
-		t.Cleanup(h.Stop)
-	}
+	servers["c"].memberList.GetMemberByID("a").SetStatus(membership.StatusActive)
+	b := servers["b"]
+	h := membership.NewHealthChecker(b.memberList, b.logger)
+	h.SetServerReference(b)
+	h.Start(20 * time.Millisecond)
+	t.Cleanup(h.Stop)
 	waitFor(t, 5*time.Second, func() bool {
-		return recorded(servers["b"], "a") == membership.StatusActive && recorded(servers["c"], "a") == membership.StatusActive
-	}, "b and c never heard that a is Active")
+		return recorded(b, "a") == membership.StatusActive && a.GetLeaderID() == "a" && servers["c"].GetLeaderID() == "a"
+	}, "b never heard that a is Active, or did not say so")
 
-	a.memberList.GetMemberByID("a").SetStatus(membership.StatusPassive) // the new one
-	a.memberList.GetMemberByID("b").SetStatus(membership.StatusPassive)
-	a.memberList.GetMemberByID("c").SetStatus(membership.StatusPassive)
-	if runElection(t, a, "a") {
-		t.Fatal("setup: elected although b and c know an Active")
+	// The new daemon. Set until it holds: what b broadcast above can still be on its way in.
+	for range 10 {
+		for _, id := range []string{"a", "b", "c"} {
+			a.memberList.GetMemberByID(id).SetStatus(membership.StatusPassive)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	waitFor(t, 5*time.Second, func() bool { return runElection(t, a, "a") }, "nobody can be elected: b and c still hold a to be Active")
+	if got := recorded(servers["c"], "a"); got == membership.StatusActive {
+		t.Errorf("c still has a as %v: b did not broadcast what it learned", got)
+	}
 }

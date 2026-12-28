@@ -75,6 +75,9 @@ func TestAPeerWithAKnownRoleKeepsTheCheapCadence(t *testing.T) {
 	h, peer, _ := newLatchTestChecker(t)
 	h.members.GetMemberByID("node-local").SetStatus(StatusPassive)
 	peer.SetStatus(StatusActive)
+	peer.mu.Lock()
+	peer.saidActive = true // one that has not said so yet is asked: denied_active_test.go
+	peer.mu.Unlock()
 
 	calls := 0
 	h.deepCheck = func(*Member) (membershipVerdict, MemberStatus) {

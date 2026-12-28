@@ -440,6 +440,7 @@ func (h *HealthChecker) performHealthChecks() {
 		// Store previous state for change detection
 		member.mu.Lock()
 		wasUnknown := member.Status == StatusUnknown
+		unconfirmed := member.Status == StatusActive && !member.saidActive
 		member.mu.Unlock()
 
 		// Check node connectivity. Every 5th cycle we do a full cluster-membership gRPC
@@ -467,7 +468,11 @@ func (h *HealthChecker) performHealthChecks() {
 		// Gated on the dial so a down peer stays on the cheap path: the deep
 		// check's 2s deadline holds up the end of the pass. A peer the last deep
 		// check rejected or could not resolve already has its own handling below.
-		askRole := !deep && wasUnknown && passCfg != nil && passCfg.Pulse.Mode == "active-passive" &&
+		//
+		// So is one recorded as Active that has not said so itself. If its daemon is
+		// restarted before it has, that looks like a promotion that is still under way,
+		// and nobody can be elected for as long as that is given (deniesActiveLocked).
+		askRole := !deep && (wasUnknown || unconfirmed) && passCfg != nil && passCfg.Pulse.Mode == "active-passive" &&
 			!h.membershipCheckFailed[member.ID] && !h.membershipUnresolved[member.ID]
 
 		probing++
@@ -478,10 +483,25 @@ func (h *HealthChecker) performHealthChecks() {
 		}(member)
 	}
 
+	// addStatus adds a member that answered to the display status, and without its latency to
+	// the one that is compared for changes. The caller holds the member's lock.
+	addStatus := func(member *Member) {
+		clusterStatus = append(clusterStatus, fmt.Sprintf("%s(%s/%s)",
+			member.Hostname, member.Latency, StatusToString(member.Status)))
+		clusterStatusForComparison = append(clusterStatusForComparison, fmt.Sprintf("%s(%s)",
+			member.Hostname, StatusToString(member.Status)))
+	}
+
+	// The members recorded as Active that said they are not, and those that said they are.
+	var denied, saidActive []*Member
+
 	for ; probing > 0; probing-- {
 		probe := <-probes
 		member, isReachable := probe.member, probe.reachable
 		wasUnknown, reportedRole, responseTime := probe.wasUnknown, probe.role, probe.took
+		if reportedRole == StatusActive {
+			saidActive = append(saidActive, member)
+		}
 
 		if probe.deep {
 			// One-shot. A node that stays unresolved falls back to the
@@ -602,16 +622,10 @@ func (h *HealthChecker) performHealthChecks() {
 				statusChanges = append(statusChanges, fmt.Sprintf("%s reports %s after recovery",
 					member.Hostname, StatusToString(reportedRole)))
 				member.saidActive = member.Status == StatusActive
-			} else if probe.handoffTo == "" &&
-				member.deniesActiveLocked(reportedRole, probe.asked, activePatience) {
-				// Recorded as Active, and it says it is not. Its daemon was replaced before
-				// anybody missed it, and its peers had asked the old one. Nothing else
-				// corrects that: a known Active refuses every election, and the member's own
-				// broadcasts are at an epoch its peers already have, under another leader.
-				// A handoff is left alone: its previous Active is Passive on purpose (#266).
-				member.setClaimLocked(Claim{Status: reportedRole})
-				statusChanges = append(statusChanges, fmt.Sprintf("%s was recorded as Active and reports %s",
-					member.Hostname, StatusToString(reportedRole)))
+			} else if member.deniesActiveLocked(reportedRole, probe.asked, activePatience) {
+				member.mu.Unlock()
+				denied = append(denied, member)
+				continue
 			}
 		} else if wasUnknown && autoFailback {
 			member.setStatusLocked(recoveredStatus(mode))
@@ -624,17 +638,22 @@ func (h *HealthChecker) performHealthChecks() {
 				member.Hostname, StatusToString(member.Status)))
 		}
 
-		// Add to display status (with latency for display)
-		clusterStatus = append(clusterStatus, fmt.Sprintf("%s(%s/%s)",
-			member.Hostname, member.Latency, StatusToString(member.Status)))
-
-		// Add to comparison status (without latency for change detection)
-		clusterStatusForComparison = append(clusterStatusForComparison, fmt.Sprintf("%s(%s)",
-			member.Hostname, StatusToString(member.Status)))
-
+		addStatus(member)
 		member.mu.Unlock()
 
 		// Floating IP health checks are disabled; failover decisions are based solely on node health
+	}
+
+	// Last, because what they are recorded as is broadcast below as a decision, and the pass can
+	// have taken seconds since they were asked.
+	for _, member := range denied {
+		if h.correctDeniedActive(member, saidActive, activePatience) {
+			statusChanges = append(statusChanges, fmt.Sprintf("%s was recorded as Active and reports %s",
+				member.Hostname, StatusToString(member.GetStatus())))
+		}
+		member.mu.Lock()
+		addStatus(member)
+		member.mu.Unlock()
 	}
 
 	// Sort status for consistent comparison (status without latency)
@@ -758,6 +777,36 @@ func (h *HealthChecker) performHealthChecks() {
 			h.logger.Error("HEALTH_CHECK: MemberList config is nil!")
 		}
 	}
+}
+
+// correctDeniedActive records what a member recorded as Active, and that has just denied it,
+// says it is, and reports whether it did.
+//
+// Its daemon was replaced before anybody missed it, and its peers had asked the old one. That
+// has to be put right here: a known Active refuses every election, and the member's own
+// broadcasts are ignored while they are at an epoch its peers already have, under another leader.
+//
+// The record is broadcast at the next epoch, and demotes a node that has become Active since it
+// was asked. So the member is asked again, and nothing is done while another says it is Active
+// and is not recorded as such: its own broadcast is on the way, and corrects this too. Nor
+// during a handoff, whose previous Active is Passive on purpose (#266).
+func (h *HealthChecker) correctDeniedActive(member *Member, saidActive []*Member, patience time.Duration) bool {
+	for _, other := range saidActive {
+		if other.GetStatus() != StatusActive {
+			return false
+		}
+	}
+	again := h.probeMember(member, true, false)
+	if !again.reachable || again.handoffTo != "" {
+		return false
+	}
+	member.mu.Lock()
+	defer member.mu.Unlock()
+	if !member.deniesActiveLocked(again.role, again.asked, patience) {
+		return false
+	}
+	member.setClaimLocked(Claim{Status: again.role})
+	return true
 }
 
 // memberProbe is what one health check of one peer found.

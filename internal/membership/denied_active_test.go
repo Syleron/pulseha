@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/rpc"
 )
 
@@ -11,7 +12,7 @@ import (
 // asked the third for its role while its old daemon was still stopping, and were told Active.
 // Its new daemon came up Passive between two of their checks. A role was only ever taken from a
 // peer recorded as Unknown, so they kept "Active", refused every election because an Active was
-// known, and the group was up nowhere for as long as the test ran: 5 of 25 restarts.
+// known, and the group was up nowhere for as long as the test ran.
 
 // deepCycle runs one pass in which the peer is asked for its role.
 func deepCycle(h *HealthChecker) {
@@ -228,5 +229,112 @@ func TestInActiveActiveThePeersWordChangesNothing(t *testing.T) {
 	deepCycle(h)
 	if got := peer.GetStatus(); got != StatusActive {
 		t.Errorf("recorded as %v, want Active", got)
+	}
+}
+
+// The rest of a pass can take seconds, and what it ends with is broadcast as a decision. The peer
+// can have been elected meanwhile, and would drop the group again.
+func TestAPeerElectedDuringThePassIsNotBroadcastAsPassive(t *testing.T) {
+	h, peer, _ := newDeniedActiveChecker(t)
+	stub := &stubServer{members: h.members}
+	h.server = stub
+	deepCycle(h)
+	stub.broadcastStates = nil
+	asked := 0
+	h.deepCheck = func(*Member) (membershipVerdict, MemberStatus) {
+		if asked++; asked == 1 {
+			return membershipConfirmed, StatusPassive
+		}
+		return membershipConfirmed, StatusActive
+	}
+	deepCycle(h)
+	if got := peer.GetStatus(); got != StatusActive || stub.broadcastStates[peer.ID] == StatusPassive {
+		t.Errorf("recorded as %v, broadcast %v; it had become Active by the end of the pass", got, stub.broadcastStates)
+	}
+}
+
+// Nor is a peer that has just become Active in its place, and is not recorded as such yet.
+func TestADenialWaitsForTheBroadcastOfTheNextActive(t *testing.T) {
+	h, peer, _ := newDeniedActiveChecker(t)
+	next := listeningPeer(t, "node-next", "host-next")
+	h.members.Config().Nodes[next.ID] = &config.Node{Hostname: next.Hostname, IP: next.IP, Port: next.Port}
+	h.members = newAATestMemberList(h.members.Config(), h.members.GetMemberByID("node-local"), peer, next)
+	peer.SetStatus(StatusActive)
+	peer.mu.Lock()
+	peer.saidActive = true
+	peer.mu.Unlock()
+	stub := &stubServer{members: h.members}
+	h.server = stub
+	h.performHealthChecks() // as recorded, before either is asked
+	stub.broadcastStates = nil
+	h.deepCheck = func(m *Member) (membershipVerdict, MemberStatus) {
+		if m == next {
+			return membershipConfirmed, StatusActive
+		}
+		return membershipConfirmed, StatusPassive
+	}
+
+	deepCycle(h)
+	if got := peer.GetStatus(); got != StatusActive {
+		t.Errorf("recorded as %v: the broadcast that follows says that nobody is Active", got)
+	}
+	if stub.broadcastStates != nil {
+		t.Errorf("broadcast %v as a change, and nothing had changed", stub.broadcastStates)
+	}
+
+	next.SetStatus(StatusActive) // its broadcast has arrived
+	deepCycle(h)
+	if got := peer.GetStatus(); got != StatusPassive {
+		t.Errorf("recorded as %v next to the new Active, want Passive", got)
+	}
+}
+
+// The node that takes a group over reports the handoff until the last address is up.
+func TestAnActiveThatIsStillTakingOverHasSaidSo(t *testing.T) {
+	h, peer, _ := newDeniedActiveChecker(t)
+	h.deepCheck = nil
+	peer.SetStatus(StatusActive)
+	servePeer(t, peer, &rpc.HealthCheckResponse{Success: true, ClusterToken: "token-a", NodeId: peer.ID,
+		Status: rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, HandoffTo: peer.ID})
+	deepCycle(h)
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if !peer.saidActive {
+		t.Error("it said it was Active, and that was not taken in")
+	}
+}
+
+// Until it has said so a restart cannot be told from a promotion, which costs a long wait. So it
+// is asked on every pass, not every fifth.
+func TestAPeerRecordedAsActiveIsAskedUntilItHasSaidSo(t *testing.T) {
+	h, peer, role := newDeniedActiveChecker(t)
+	calls := 0
+	h.deepCheck = func(*Member) (membershipVerdict, MemberStatus) { calls++; return membershipConfirmed, *role }
+	peer.SetStatus(StatusActive)
+	*role = StatusPassive
+	runCycles(h, 2)
+	*role = StatusActive
+	runCycles(h, 2)
+	if calls != 3 {
+		t.Errorf("asked %d times in four passes, want 3: until the pass in which it said so", calls)
+	}
+}
+
+// Without a second answer the first one is too old to act on. The peer is asked again later.
+func TestADenialThatCannotBeRepeatedIsNotActedOn(t *testing.T) {
+	for _, second := range []membershipVerdict{membershipConfirmed, membershipUnverified} {
+		h, peer, _ := newDeniedActiveChecker(t)
+		deepCycle(h)
+		asked := 0
+		h.deepCheck = func(*Member) (membershipVerdict, MemberStatus) {
+			if asked++; asked == 1 {
+				return membershipConfirmed, StatusPassive
+			}
+			return second, StatusUnknown
+		}
+		deepCycle(h)
+		if got := peer.GetStatus(); got != StatusActive || asked != 2 {
+			t.Errorf("verdict %v: recorded as %v after asking %d times, want Active after 2", second, got, asked)
+		}
 	}
 }
