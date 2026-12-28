@@ -402,6 +402,8 @@ more likely to be failed over unnecessarily.
 1. When a node fails, only its addresses are redistributed, to the healthy nodes the group is
    assigned to, respecting `capacity`.
 2. A node that recovers, or joins, is given addresses back as the coordinator rebalances.
+3. A node that was frozen or cut off gives up what others took over as soon as it is back
+   ([ADR-0010](docs/adr/0010-a-node-that-was-away-gives-way.md)).
 
 ### Two-Node Clusters and the Witness
 

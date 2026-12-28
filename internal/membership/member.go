@@ -2,6 +2,7 @@ package membership
 
 import (
 	"fmt"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
@@ -794,6 +795,17 @@ func (m *Member) BringDownIPs(ips []string) error {
 	return nil
 }
 
+// sameAddress reports whether a and b are one address and mask, however they are written: an
+// IPv6 address in the config need not be in the form a node reports it in.
+func sameAddress(a, b string) bool {
+	if a == b {
+		return true
+	}
+	p, errA := netip.ParsePrefix(a)
+	q, errB := netip.ParsePrefix(b)
+	return errA == nil && errB == nil && p == q
+}
+
 // groupIPsByInterface maps each IP to the correct interface based on group assignments
 func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) {
 	ifaceToIPs := make(map[string][]string)
@@ -823,7 +835,7 @@ func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) 
 		matched := false
 		for g, ipList := range cfg.Groups {
 			for _, gip := range ipList {
-				if gip == ip {
+				if sameAddress(gip, ip) {
 					groupName = g
 					matched = true
 					break

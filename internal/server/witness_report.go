@@ -72,15 +72,18 @@ func witnessPeerBudget(ctx context.Context, now time.Time) time.Duration {
 
 // ownClaim is this node's Claim as it would report it. It takes the local
 // member's lock and nothing else: the member list's read lock to find the
-// member, and the published convergence pair for the epoch.
+// member, the published convergence pair for the epoch, and awayGuard's own.
 func (s *Server) ownClaim(localID string) *rpc.MemberClaim {
 	epoch, elected := s.reportedConvergence()
 	out := &rpc.MemberClaim{NodeId: localID, ClusterEpoch: epoch, ElectedNode: elected}
-	if local := s.memberList.GetMemberByID(localID); local != nil {
+	// One that is stopping or leaving is letting its addresses go one by one. Whoever holds
+	// one of them too must not give way to it.
+	if local := s.memberList.GetMemberByID(localID); local != nil && !s.stopping.Load() && !s.dropping.Load() {
 		c := local.Claim()
 		out.Status = rpc.MemberStatusEnum(c.Status)
 		out.ActiveIps = c.ActiveIPs
 	}
+	out.Away = s.away.now(time.Now())
 	return out
 }
 

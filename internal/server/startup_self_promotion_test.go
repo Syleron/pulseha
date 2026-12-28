@@ -27,15 +27,17 @@ type incumbentPeer struct {
 
 	mu          sync.Mutex
 	makePassive int
+	handoffTo   string
 }
 
 func (p *incumbentPeer) HealthCheck(_ context.Context, _ *rpc.HealthCheckRequest) (*rpc.HealthCheckResponse, error) {
 	return &rpc.HealthCheckResponse{Success: true, ClusterToken: p.token, NodeId: p.id, Status: p.role}, nil
 }
 
-func (p *incumbentPeer) MakePassive(_ context.Context, _ *rpc.MakePassiveRequest) (*rpc.MakePassiveResponse, error) {
+func (p *incumbentPeer) MakePassive(_ context.Context, req *rpc.MakePassiveRequest) (*rpc.MakePassiveResponse, error) {
 	p.mu.Lock()
 	p.makePassive++
+	p.handoffTo = req.HandoffTo
 	p.mu.Unlock()
 	return &rpc.MakePassiveResponse{Success: true, Message: "released"}, nil
 }
@@ -199,5 +201,39 @@ func TestAPromotionThatStillStandsBroadcastsItsFinalState(t *testing.T) {
 	}
 	if got := s.memberList.GetMemberByID(selfPromoteLocal).GetStatus(); got != membership.StatusActive {
 		t.Errorf("local status = %v, want Active", got)
+	}
+}
+
+// A frozen Active answers nobody, so the node taking over keeps asking it to release, and
+// the first request to get through is the one that lands as it is let run. It released, saw
+// no Active, and elected itself while the other was still bringing the group up: 3.7s with
+// every address on both nodes. The release says whom it is for, and the node taking over
+// does not let the other's view of it undo the promotion.
+func TestAReleaseByANodeThatWokeUpIsAHandoff(t *testing.T) {
+	t.Run("it reads Passive", func(t *testing.T) { releaseIsAHandoff(t, rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE, false) })
+	t.Run("it is Active, and the promotion forced", func(t *testing.T) {
+		releaseIsAHandoff(t, rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, true)
+	})
+}
+
+func releaseIsAHandoff(t *testing.T, role rpc.MemberStatusEnum, force bool) {
+	s, peer := newSelfPromotionServer(t, role)
+	during, receiving := "", false
+	s.afterPromotionTransfer = func() {
+		during, receiving = s.HandoffInProgress(), s.receivingHandoff(selfPromoteLocal)
+	}
+
+	s.performPromotionAsync(selfPromoteLocal, nil, force)
+
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	if peer.handoffTo != selfPromoteLocal {
+		t.Errorf("asked to release for %q; want %q, or it elects itself", peer.handoffTo, selfPromoteLocal)
+	}
+	if during != selfPromoteLocal || !receiving {
+		t.Errorf("during the transfer: handoff to %q, receiving %v; want it guarded", during, receiving)
+	}
+	if after := s.HandoffInProgress(); after != "" {
+		t.Errorf("still a handoff to %q after the promotion", after)
 	}
 }
