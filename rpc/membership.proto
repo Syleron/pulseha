@@ -1,0 +1,125 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+// Join Request/Response
+message JoinRequest {
+    string hostname = 1;  // Node hostname (display/identifier only)
+    string token = 2;    // Cluster join token
+    string node_id = 3;  // Required node ID
+    string bind_ip = 4;  // Optional local bind IP
+    string bind_port = 5; // Optional local bind port
+    // The joining node's public certificate, PEM encoded. Never a key.
+    //
+    // Carried with the request so the node is in the cluster's trust set the
+    // moment it is in the cluster's config, rather than whenever its own publish
+    // happens to propagate afterwards (#111, ADR-0005 step 3). Empty from a node
+    // running a build that predates this, which is a node that publishes for
+    // itself a moment later -- so the joinee records what it is given and does
+    // not require it.
+    string tls_cert = 6;
+    // Joins as the cluster's Witness: a member that never serves and is never
+    // counted. Fixed for the node's lifetime -- there is no RPC that changes it
+    // afterwards (docs/adr/0008-a-witness-rules-on-overlapping-claims.md).
+    bool witness = 7;
+    // The version of the Witness protocol the joiner understands; 0 from a build
+    // that predates it. Such a build may not join a cluster that has a Witness:
+    // it would count the Witness as a node, and drop its role from every config
+    // it sends on. See HealthCheckResponse.witness_protocol_version.
+    int32 witness_protocol_version = 8;
+}
+
+message JoinResponse {
+    bool success = 1;
+    string message = 2;
+    string node_id = 3;
+    bytes cluster_config = 4;  // Full cluster configuration for the joining node
+}
+
+// Leave Request/Response
+message LeaveRequest {
+    string node_id = 1;
+    // Remove another node even if a machine that was reset is at its address and still
+    // holds floating IPs.
+    bool force = 2;
+}
+
+message LeaveResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+// Remove Request/Response
+message RemoveRequest {
+    string node_id = 1;
+}
+
+message RemoveResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+// CoordinateRemoval Request/Response
+// Used when a node wants to leave the cluster in a deterministic way.
+// The coordinator ensures all cluster members remove the node before responding.
+message CoordinateRemovalRequest {
+    string node_id = 1;  // The node ID requesting to leave
+}
+
+message CoordinateRemovalResponse {
+    bool success = 1;
+    string message = 2;
+    int32 updated_nodes = 3;  // Number of nodes successfully updated
+    repeated string failed_nodes = 4;  // Node IDs that failed to update
+}
+
+// The detail of the refusal a node gets that was removed from the cluster and does not
+// know it yet: it was down, cut off or frozen at the time. See refuseRemoved.
+message NodeRemoved {
+    string node_id = 1;
+    int32 change = 2; // config.RemovedNode.Change
+}
+
+// Cluster Management
+message CreateClusterRequest {
+    string bind_ip = 1;
+    string bind_port = 2;
+    string mode = 3;  // active-passive or active-active
+    string node_id = 4; // optional: custom node ID for first node
+}
+
+message CreateClusterResponse {
+    bool success = 1;
+    string message = 2;
+    string token = 3;  // Add token field for cluster join token
+    string node_id = 4;  // Generated node ID for the first node
+}
+
+// Token Management Request/Response
+message TokenRequest {
+    bool regenerate = 1; // If true, generate a new token; if false, return current token
+}
+
+message TokenResponse {
+    bool success = 1;
+    string message = 2;
+    string token = 3; // The cluster join token
+}
+
+// Server-driven join
+message InitiateJoinRequest {
+    string target_host = 1;
+    string target_port = 2;
+    string token = 3;
+    string bind_ip = 4;
+    string bind_port = 5;
+    string node_id = 6;
+    bool witness = 7; // Join as the cluster's Witness; see JoinRequest.witness
+}
+
+message InitiateJoinResponse {
+    bool success = 1;
+    string message = 2;
+}

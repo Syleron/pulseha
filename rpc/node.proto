@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+// Promote Request/Response
+message PromoteRequest {
+    string node_id = 1;
+    repeated string ips = 2;
+    bool force_demote = 3;
+}
+
+message PromoteResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+// MakePassive Request/Response
+message MakePassiveRequest {
+    string node_id = 1;
+    // Set when the demotion is the first step of explicitly promoting the node
+    // named here. The demoted node then reports a handoff in progress until the target
+    // turns Active or the handoff window lapses, so no election fills the gap.
+    string handoff_to = 2;
+}
+
+message MakePassiveResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+// Maintenance Mode Request/Response
+message SetMaintenanceRequest {
+    bool enable = 1;   // true = enter maintenance, false = exit maintenance
+    string node_id = 2; // optional: target node UUID; defaults to local node if empty
+    // The node is about to be removed: it lets go of its addresses but publishes nothing.
+    // The removal is the config change, and a version of the node's own would compete with
+    // what the other nodes change meanwhile. A build that predates this publishes.
+    bool leaving = 3;
+}
+
+message SetMaintenanceResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+// Node Capacity Request/Response
+message SetCapacityRequest {
+    string node_id = 1; // optional: target node UUID; defaults to local node if empty
+    int32 capacity = 2; // max floating IPs the node may host; 0 = unlimited
+}
+
+message SetCapacityResponse {
+    bool success = 1;
+    string message = 2;
+}
