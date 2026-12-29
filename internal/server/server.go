@@ -1223,6 +1223,11 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 			Message: "join request carried no bind address; the joining node must supply one",
 		}, nil
 	}
+	// The same goes for a port nobody can connect to.
+	if err := checkPort(req.BindPort); err != nil {
+		s.logger.Warn("Refusing join with an unusable bind port", "hostname", req.Hostname, "bind_port", req.BindPort)
+		return &rpc.JoinResponse{Success: false, Message: "join request: bind port " + err.Error()}, nil
+	}
 
 	// Serialize with CreateCluster and InitiateJoin to prevent a TOCTOU race
 	// where the tokenless first-node branch below (or two concurrent tokenless
@@ -5210,6 +5215,10 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	// Serialize with InitiateJoin to prevent a TOCTOU race where both pass
 	// ClusterCheck() concurrently (both see 0 nodes) and both activate as
 	// "first node", producing dual-active in active-passive mode.
+	//
+	// A cluster that this node is just leaving is waited for first, as InitiateJoin does.
+	s.reconfigureMu.Lock()
+	s.reconfigureMu.Unlock() //nolint:staticcheck // only waited for
 	s.clusterInitMu.Lock()
 	defer s.clusterInitMu.Unlock()
 
@@ -5227,6 +5236,18 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	bindPort := req.BindPort
 	if bindPort == "" {
 		bindPort = "8080"
+	}
+	// Before anything is written: the listener is started last, and by then the
+	// cluster exists. 0 asks for any free port, and Reconfigure records which.
+	if bindPort != "0" {
+		if err := checkPort(bindPort); err != nil {
+			s.logger.Warn("CreateCluster rejected: unusable bind port", "bind_port", bindPort)
+			return &rpc.CreateClusterResponse{Success: false, Message: "bind port " + err.Error()}, nil
+		}
+	}
+	if err := s.preflightBind(utils.SanitizeIPv6(req.BindIp), bindPort); err != nil {
+		s.logger.Warn("CreateCluster rejected: cannot listen there", "bind_ip", req.BindIp, "bind_port", bindPort, "error", err)
+		return &rpc.CreateClusterResponse{Success: false, Message: "bind preflight failed: " + err.Error()}, nil
 	}
 
 	// Get hostname for certificates
@@ -7752,6 +7773,12 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	if req == nil || req.TargetHost == "" {
 		return &rpc.InitiateJoinResponse{Success: false, Message: "target_host is required"}, nil
 	}
+	// preflightBind does not refuse 0, which would be recorded as it is.
+	if req.BindPort != "" {
+		if err := checkPort(req.BindPort); err != nil {
+			return &rpc.InitiateJoinResponse{Success: false, Message: "bind port " + err.Error()}, nil
+		}
+	}
 
 	// Serialize with CreateCluster to prevent a TOCTOU race where both pass
 	// ClusterCheck() concurrently (both see 0 nodes) and both activate as
@@ -8026,6 +8053,14 @@ func configMembers(payload []byte) []string {
 		return nil
 	}
 	return slices.Collect(maps.Keys(cfg.Nodes))
+}
+
+// checkPort says whether peers can connect to port: a number from 1 to 65535.
+func checkPort(port string) error {
+	if !utils.IsPort(port) {
+		return fmt.Errorf("%q is not a number from 1 to 65535", port)
+	}
+	return nil
 }
 
 // preflightBind verifies that we can bind a TCP listener on the given ip:port
