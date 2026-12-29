@@ -928,6 +928,31 @@ func TestAnAddressMovedHereWhileAskingIsKept(t *testing.T) {
 	}
 }
 
+// The cluster becomes active-passive while a, which was away, waits for a member that does not
+// answer. a is the Active that stays, and b has just given x up for it.
+func TestAModeSwitchWhileAskingLeavesTheAddressUp(t *testing.T) {
+	const x = "10.0.0.1/24"
+	for _, away := range []rpc.AwayEnum{awayPaused, awayCutOff} {
+		for _, mode := range []string{"active-passive", "active-active"} {
+			servers := newAwayCluster(t, map[string][]string{"a": {x}, "b": {x}, "c": nil})
+			a := servers["a"]
+			setVoterAddress(t, a, "c", silentAddress(t))
+			makeAway(a, away)
+			done := make(chan struct{})
+			go func() { defer close(done); a.settleIfAway(time.Now()) }()
+			time.Sleep(300 * time.Millisecond) // b has answered
+			a.config.Lock()
+			a.config.Pulse.Mode = mode
+			a.config.Unlock()
+			<-done
+			// The control: without the switch, a gives up what b serves.
+			if got, kept := heldBy(a, "a"), mode == "active-passive"; (len(got) == 1) != kept {
+				t.Errorf("%v, now %s: a holds %v; want it kept: %v", away, mode, got, kept)
+			}
+		}
+	}
+}
+
 // A link that comes and goes: what was heard before it went says nothing about now.
 func TestLosingTheMajorityAgainStartsTheWaitAgain(t *testing.T) {
 	const x = "10.0.0.1/24"
