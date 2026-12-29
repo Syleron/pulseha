@@ -972,7 +972,10 @@ type releaseAttempt struct {
 	// Vanished means the address was already gone, so there was nothing to
 	// release. The pass got the state it wanted; another hand produced it.
 	Vanished bool
-	// Err is set only when the release of an address the node still holds
+	// Kept means this node was given the address while the pass was at work, so
+	// it is up, or was to be put back up: Err is set if that failed.
+	Kept bool
+	// Err is otherwise set only when the release of an address the node still holds
 	// genuinely failed — the case worth an error in the log.
 	Err error
 }
@@ -984,11 +987,11 @@ type releaseAttempt struct {
 // "not held": the pass got the state it wanted either way. A release that failed
 // on an address the node still holds is not — dropping it would take the address
 // out of every set the next pass computes, stranding it exactly as defect #40
-// did, so it stays on the list and gets retried.
+// did, so it stays on the list and gets retried. One that was kept is this node's.
 func releasedForBookkeeping(attempts []releaseAttempt) []string {
 	var released []string
 	for _, attempt := range attempts {
-		if attempt.Err == nil {
+		if attempt.Err == nil && !attempt.Kept {
 			released = append(released, attempt.IP)
 		}
 	}
@@ -1011,9 +1014,16 @@ func releasedForBookkeeping(attempts []releaseAttempt) []string {
 // after a failure is what distinguishes "lost the race" from "could not do it":
 // the residual window between the check and the kernel call cannot be closed,
 // only classified.
+//
+// expected says whether this node is to hold the address now, and is asked on both
+// sides of the bring-down. A placement claims an address and then leaves it alone if
+// it is up, so one claimed after the surplus was chosen would be reported as placed
+// and then taken down. Claimed before the bring-down, it is seen by the first check
+// or by the second, which puts it back; claimed after it, the placement finds the
+// address gone and brings it up itself.
 func releaseSurplusFloatingIPs(surplus map[string][]string,
-	stillHeld func(iface, ip string) bool,
-	bringDown func(iface, ip string) error) []releaseAttempt {
+	stillHeld, expected func(iface, ip string) bool,
+	bringDown, bringUp func(iface, ip string) error) []releaseAttempt {
 
 	ifaces := make([]string, 0, len(surplus))
 	for iface := range surplus {
@@ -1024,11 +1034,19 @@ func releaseSurplusFloatingIPs(surplus map[string][]string,
 	var attempts []releaseAttempt
 	for _, iface := range ifaces {
 		for _, ip := range surplus[iface] {
+			if expected(iface, ip) {
+				attempts = append(attempts, releaseAttempt{Iface: iface, IP: ip, Kept: true})
+				continue
+			}
 			if !stillHeld(iface, ip) {
 				attempts = append(attempts, releaseAttempt{Iface: iface, IP: ip, Vanished: true})
 				continue
 			}
 			err := bringDown(iface, ip)
+			if expected(iface, ip) {
+				attempts = append(attempts, releaseAttempt{Iface: iface, IP: ip, Kept: true, Err: bringUp(iface, ip)})
+				continue
+			}
 			if err != nil && !stillHeld(iface, ip) {
 				attempts = append(attempts, releaseAttempt{Iface: iface, IP: ip, Vanished: true})
 				continue

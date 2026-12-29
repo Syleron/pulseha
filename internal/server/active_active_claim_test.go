@@ -45,7 +45,7 @@ func TestAnAddressIsClaimedBeforeItIsPlaced(t *testing.T) {
 				}
 			}
 
-			takeBack := s.claimBeforePlacing([]string{two, three})
+			takeBack := s.claimBeforePlacing(s.config, []string{two, three})
 			check("while placing", tc.during)
 			takeBack(tc.failed)
 			check("afterwards", tc.after)

@@ -3847,7 +3847,13 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 				if place == nil {
 					place = s.bringUpAddedIPLocally
 				}
+				// Claimed first, or the enforce pass this wakes finds an address up that
+				// this node does not own, and takes it down.
+				takeBack := s.claimBeforePlacing(s.config, []string{ipToUse})
 				placed, warning := place(iface, ipToUse)
+				if !placed {
+					takeBack([]string{ipToUse})
+				}
 				if warning != "" {
 					// Logged as well as returned: the caller may not keep the
 					// warning, and the line below still says the add succeeded.
@@ -7391,8 +7397,7 @@ func (s *Server) ResyncNetwork(ctx context.Context, req *rpc.ResyncNetworkReques
 //
 // takeBack undoes it for the addresses that did not come up: those it added, and the
 // change to Active if that leaves the node with none.
-func (s *Server) claimBeforePlacing(ips []string) (takeBack func(failed []string)) {
-	cfg := s.currentConfig()
+func (s *Server) claimBeforePlacing(cfg *config.Config, ips []string) (takeBack func(failed []string)) {
 	local := s.memberList.GetMemberByID(cfg.Pulse.LocalNode)
 	if cfg.Pulse.Mode != "active-active" || local == nil || len(ips) == 0 {
 		return func([]string) {}
@@ -7485,7 +7490,7 @@ func (s *Server) BringUpIP(ctx context.Context, req *rpc.UpIpRequest) (*rpc.UpIp
 	// the claim comes first, as it does in MemberList.Place. Recorded only after the
 	// addresses were up, it lost to that pass every time, and a node given a failed
 	// peer's address took it straight down again.
-	takeBack := s.claimBeforePlacing(normalized)
+	takeBack := s.claimBeforePlacing(s.currentConfig(), normalized)
 	s.ipMonitor.AddExpectedIPs(req.Iface, normalized)
 
 	// One snapshot for the whole request, so an address this node already holds on

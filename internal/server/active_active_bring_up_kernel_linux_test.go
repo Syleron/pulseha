@@ -104,8 +104,84 @@ func TestActiveActiveBringUpKernel(t *testing.T) {
 			}
 		})
 	}
+	t.Run("claimed while it is being released", func(t *testing.T) { claimWhileReleasing(t, iface) })
+	t.Run("added while a pass is running", func(t *testing.T) { addWhileEnforcing(t, iface) })
 	t.Run("an address removed meanwhile", func(t *testing.T) { removeWhileBringingUp(t, iface) })
 	t.Run("an address that comes up while leaving", func(t *testing.T) { leaveWhileBringingUp(t, iface) })
+}
+
+// Found as a rare failure of the test above. A failed bring-up leaves its address up and
+// unclaimed, and a pass sets out to release it. Given to this node again by then, it was
+// found up and reported as placed, and the pass then took down both the address and the claim.
+func claimWhileReleasing(t *testing.T, iface string) {
+	s := newVotingServer(t, "a")
+	t.Cleanup(s.ipMonitor.Stop)
+	const again, unclaimed = "10.254.80.1/24", "10.254.80.2/24"
+	s.config.Groups = map[string][]string{"group": {again, unclaimed}}
+	s.config.Nodes["a"].IPGroups = map[string][]string{iface: {"group"}}
+	local := s.memberList.GetMemberByID("a")
+	local.SetClaim(membership.Claim{Status: membership.StatusActive})
+	for _, ip := range []string{again, unclaimed} {
+		if err := network.BringIPup(iface, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What every placement does first, after the pass has chosen what to release.
+	claimed := false
+	s.logger.SetOutput(&onLogLine{match: "ENFORCE: releasing floating IPs", do: func() {
+		local.UpdateClaim(func(c membership.Claim) (membership.Claim, bool) { return c.WithAddresses(again), true })
+		claimed = true
+	}})
+	s.ipMonitor.TriggerEnforce()
+	waitFor(t, 5*time.Second, func() bool {
+		held, _, err := network.CheckIfIPExists(unclaimed)
+		return err == nil && !held
+	}, "the address nobody claimed was not released")
+	time.Sleep(200 * time.Millisecond) // the rest of the pass
+	s.ipMonitor.Stop()
+
+	if !claimed {
+		t.Fatal("the pass never set out to release anything")
+	}
+	if held, _, err := network.CheckIfIPExists(again); err != nil || !held {
+		t.Errorf("%s was taken down after this node was given it (%v)", again, err)
+	}
+	if got := local.GetActiveIPs(); !slices.Equal(got, []string{again}) {
+		t.Errorf("claim = %v, want %s", got, again)
+	}
+}
+
+// add-ip on the node that takes the address: the pass it wakes must find it claimed.
+func addWhileEnforcing(t *testing.T, iface string) {
+	prevLocation := config.CONFIG_LOCATION
+	config.CONFIG_LOCATION = filepath.Join(t.TempDir(), "config.json")
+	t.Cleanup(func() { config.CONFIG_LOCATION = prevLocation })
+	s := newVotingServer(t, "a")
+	t.Cleanup(s.ipMonitor.Stop)
+	s.config.Pulse.HealthCheckInterval, s.config.Pulse.FailOverInterval = 1000, 5000
+	s.config.Pulse.FailOverLimit = 10000
+	s.config.Groups = map[string][]string{"group": {}}
+	s.config.Nodes["a"].IPGroups = map[string][]string{iface: {"group"}}
+	local := s.memberList.GetMemberByID("a")
+	local.SetClaim(membership.Claim{Status: membership.StatusActive})
+	const ip = "10.254.81.1/24"
+	var claimedFirst bool
+	s.placeAddedIP = func(iface, ip string) (bool, string) {
+		claimedFirst = slices.Contains(local.GetActiveIPs(), ip)
+		placed, warning := s.bringUpAddedIPLocally(iface, ip)
+		time.Sleep(200 * time.Millisecond) // the pass that woke
+		return placed, warning
+	}
+	resp, err := s.AddIPToGroup(t.Context(), &rpc.AddIPToGroupRequest{GroupName: "group", Ip: ip})
+	if err != nil || !resp.Success {
+		t.Fatalf("add-ip: %v %v", resp, err)
+	}
+	if held, _, err := network.CheckIfIPExists(ip); err != nil || !held {
+		t.Errorf("%s was taken down again (%v); claimed before it went up: %v", ip, err, claimedFirst)
+	}
+	if !slices.Contains(local.GetActiveIPs(), ip) {
+		t.Errorf("%s is not in the node's claim", ip)
+	}
 }
 
 // Found in review: an address that was being brought up when this node left came up after the
