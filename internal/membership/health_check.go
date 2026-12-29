@@ -1594,6 +1594,7 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 		return
 	}
 
+	lostAlready := h.orphanedIPs(members)
 	deduped := h.resolveDuplicateAssignments(members)
 	redistributed, refused := h.redistributeOrphanedIPs(members)
 	// Placing takes some 4 seconds, and a node that is back by then can have the role again.
@@ -1603,7 +1604,7 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 	// of a vote ends it, and it is repeated on the next pass, which a move holds up as long.
 	moved := false
 	if !refused && (!redistributed || clusterCoordinator(members, h.failoverGrace()) == localID) {
-		moved = h.rebalanceActiveActive(members)
+		moved = h.rebalanceActiveActive(members, lostAlready)
 	}
 
 	// Broadcast so peers converge on the new assignments quickly.
@@ -2078,7 +2079,11 @@ func orphanedGroupIPs(groups map[string][]string, hosted map[string]bool) []stri
 // address every eleven seconds on the whitecrane cluster, so the ~150 moves a
 // switch out of active-passive needs took about 27 minutes to converge
 // (docs/TEST-PLAN.md defects #2/#26).
-func (h *HealthChecker) rebalanceActiveActive(members map[string]*Member) bool {
+//
+// It stops when an address is lost that is not one of lostAlready, those the pass began with.
+// Placing takes some 4 seconds and so does every move, and only the next pass places it. Those
+// it began with do not stop it: one that no node can take would for good.
+func (h *HealthChecker) rebalanceActiveActive(members map[string]*Member, lostAlready []string) bool {
 	if h.server == nil {
 		return false
 	}
@@ -2100,6 +2105,11 @@ func (h *HealthChecker) rebalanceActiveActive(members map[string]*Member) bool {
 		// it is sent, and the source has already let it go.
 		if cfg := h.members.Config(); cfg == nil || cfg.Pulse.Mode != "active-active" {
 			h.logger.Info("ACTIVE_CHECK: the cluster is no longer active-active, not rebalancing")
+			break
+		}
+		lost := slices.DeleteFunc(h.orphanedIPs(members), func(ip string) bool { return slices.Contains(lostAlready, ip) })
+		if len(lost) > 0 {
+			h.logger.Info("ACTIVE_CHECK: addresses were lost meanwhile, not rebalancing before they are placed", "count", len(lost))
 			break
 		}
 		src, dst := nodes[move.Src], nodes[move.Dst]
