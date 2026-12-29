@@ -462,7 +462,7 @@ func handoffCluster(t *testing.T, active string, ids ...string) map[string]*Serv
 			}
 		}
 		servers[id] = s
-		addresses[id] = serveVoter(t, s)
+		addresses[id] = serveNode(t, s)
 	}
 	for _, s := range servers {
 		for id, addr := range addresses {

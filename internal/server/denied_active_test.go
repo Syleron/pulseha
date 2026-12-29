@@ -24,7 +24,7 @@ func TestAMemberWhosePeersHeardItsOldDaemonCanBeElected(t *testing.T) {
 			}
 		}
 		servers[id] = s
-		addresses[id] = serveVoter(t, s)
+		addresses[id] = serveNode(t, s)
 	}
 	for _, s := range servers {
 		for id, addr := range addresses {

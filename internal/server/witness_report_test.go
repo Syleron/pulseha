@@ -20,12 +20,12 @@ func newWitnessTrio(t *testing.T, bAddr string) (a, b, w *Server) {
 	a, b, w = newVotingServer(t, "a"), newVotingServer(t, "b"), newVotingServer(t, "c")
 	all := map[string]*Server{"a": a, "b": b, "c": w}
 	certs := map[string]string{}
-	addrs := map[string]string{}
+	free := freeAddrs(t, 3)
+	addrs := map[string]string{"a": free[0], "b": free[1], "c": free[2]}
 	for id, s := range all {
 		dir := t.TempDir()
 		s.SetCertDir(dir)
 		certs[id] = mintIdentityInto(t, dir, id)
-		addrs[id] = freeAddr(t)
 	}
 	for _, s := range all {
 		for id, node := range s.config.Nodes {
@@ -47,16 +47,22 @@ func newWitnessTrio(t *testing.T, bAddr string) (a, b, w *Server) {
 	return a, b, w
 }
 
-// freeAddr is a loopback address nothing is listening on, for a listener to take.
-func freeAddr(t *testing.T) string {
+// goneAddr refuses every connection. A port that was free a moment ago does not:
+// the next listener the test opens may be given it.
+const goneAddr = "127.0.0.1:1"
+
+// freeAddrs is n loopback addresses nothing is listening on, for listeners to take.
+func freeAddrs(t *testing.T, n int) (addrs []string) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range n {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close() // all held until the end, or one port is given out twice
+		addrs = append(addrs, ln.Addr().String())
 	}
-	addr := ln.Addr().String()
-	ln.Close()
-	return addr
+	return addrs
 }
 
 func peerView(t *testing.T, resp *rpc.WitnessReportResponse, id string) *rpc.PeerView {
@@ -165,15 +171,9 @@ func TestAPeerThatAcceptsButNeverAnswersIsNotVisible(t *testing.T) {
 }
 
 func TestAPeerThatIsGoneOrAnswersAsSomeoneElseIsNotVisible(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gone := closed.Addr().String()
-	closed.Close()
 	for _, name := range []string{"gone", "answers as another member"} {
 		t.Run(name, func(t *testing.T) {
-			addr := gone
+			addr := goneAddr
 			if name != "gone" {
 				// The Witness is pointed at a's own listener while it expects b.
 				addr = ""
@@ -244,10 +244,7 @@ func TestTheWitnessAnswerBeforePromoting(t *testing.T) {
 		}
 	})
 	t.Run("a peer the Witness cannot see clears the fence", func(t *testing.T) {
-		closed, _ := net.Listen("tcp", "127.0.0.1:0")
-		gone := closed.Addr().String()
-		closed.Close()
-		a, _, _ := newWitnessTrio(t, gone)
+		a, _, _ := newWitnessTrio(t, goneAddr)
 		a.witnessFence.fence(time.Now(), nil)
 		if got := a.witnessAnswerFor(context.Background(), "b"); got != witnessPeerNotVisible {
 			t.Errorf("answer = %s, want peer-not-visible", got)

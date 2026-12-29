@@ -139,7 +139,7 @@ func TestSettingTheWitnessAddress(t *testing.T) {
 			t.Errorf("witness_address %q accepted", bad)
 		}
 	}
-	addr := freeAddr(t)
+	addr := freeAddrs(t, 1)[0]
 	resp, err := s.UpdateConfig(context.Background(), &rpc.UpdateConfigRequest{Key: "witness_address", Value: addr})
 	if err != nil || !resp.Success || !strings.Contains(resp.Message, "published") {
 		t.Fatalf("UpdateConfig(witness_address) = %+v, %v", resp, err)

@@ -32,7 +32,7 @@ func newHandoffCluster(t *testing.T) map[string]*Server {
 		s.memberList.GetMemberByID("a").SetStatus(membership.StatusActive)
 		s.quorumManager.UpdateNodeCount(4)
 		servers[id] = s
-		addresses[id] = serveVoter(t, s)
+		addresses[id] = serveNode(t, s)
 	}
 	for _, s := range servers {
 		for id, addr := range addresses {

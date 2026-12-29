@@ -113,7 +113,7 @@ func TestTheTickClosesConnectionsNobodyNeeds(t *testing.T) {
 	})
 	t.Run("moved", func(t *testing.T) {
 		a, _, conn := askedWitness(t)
-		a.config.Nodes["c"].WitnessAddress = freeAddr(t)
+		a.config.Nodes["c"].WitnessAddress = goneAddr
 		a.witnessLoopTick()
 		assertClosed(t, conn, "a Witness that moved")
 	})
