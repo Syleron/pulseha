@@ -155,7 +155,7 @@ func TestAMemberThatRefusesThisNodeIsNotTakenForAStranger(t *testing.T) {
 
 			// Whether the member agrees to release is its own answer to give.
 			// What it must not be is passed over without having given one.
-			released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal)
+			released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal, false)
 
 			if !released && provablyDown {
 				t.Errorf("a live member was passed over without releasing (err %v)", err)
@@ -181,7 +181,7 @@ func TestATwoNodeSurvivorOfAReimagedPeerIsNotHeldUpByTheProbe(t *testing.T) {
 	putResetNodeAt(t, s, selfPromotePeer, "node-a-reset", resetNewCertificate)
 	s.probeAddedIP = func(string, string) (string, bool, error) { return "02:42:ac:11:00:02", true, nil }
 
-	if _, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal); !provablyDown {
+	if _, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), selfPromotePeer, selfPromoteLocal, false); !provablyDown {
 		t.Errorf("provablyDown = false (err %v), want true", err)
 	}
 }
@@ -211,7 +211,7 @@ func TestAStrangerIsOnlyPassedOverIfNobodyAnswersForTheAddresses(t *testing.T) {
 				putResetNodeAt(t, s, "c", "c-reset", kind)
 				s.probeAddedIP = tc.probe
 
-				released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), "c", "a")
+				released, provablyDown, err := s.confirmPeerReleasedIPs(context.Background(), "c", "a", false)
 
 				if released {
 					t.Error("released = true; a stranger cannot release on the member's behalf")
@@ -595,7 +595,7 @@ func TestTheNodeBeingPromotedIsAskedWhoHoldsItsAddresses(t *testing.T) {
 
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				_, provablyDown, err := s.confirmPeerReleasedIPs(ctx, "c", tc.target)
+				_, provablyDown, err := s.confirmPeerReleasedIPs(ctx, "c", tc.target, false)
 				if provablyDown != (tc.holder == "") || errors.Is(err, errFloatingIPAnswered) != (tc.holder != "") {
 					t.Fatalf("provablyDown = %v, err = %v, want holder %q", provablyDown, err, tc.holder)
 				}
