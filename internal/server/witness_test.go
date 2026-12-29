@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"net"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -147,18 +146,11 @@ func TestAWitnessJoinIsRecordedAsAWitness(t *testing.T) {
 // three. A Witness join must not reach a cluster with one in it, and must not
 // reach one it cannot ask either.
 func TestAWitnessJoinIsRefusedUnlessEveryPeerUnderstandsIt(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	unreachable := closed.Addr().String()
-	closed.Close()
-
 	for _, tc := range []struct {
 		name, peer, want string
 	}{
 		{"an older peer", serveVoter(t, &witnessVersionPeer{version: 0}), "predates the Witness"},
-		{"a peer that cannot be asked", unreachable, "cannot confirm"},
+		{"a peer that cannot be asked", goneAddr, "cannot confirm"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newRemoveIPTestServer(t, tc.peer)

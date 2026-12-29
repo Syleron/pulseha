@@ -46,7 +46,7 @@ func newAwayCluster(t *testing.T, claims map[string][]string) map[string]*Server
 			s.recordVerifiedIPs(id, ips, false)
 			return nil
 		}
-		servers[id], addresses[id] = s, serveVoter(t, s)
+		servers[id], addresses[id] = s, serveNode(t, s)
 	}
 	for _, s := range servers {
 		for id, addr := range addresses {

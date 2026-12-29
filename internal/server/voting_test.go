@@ -48,6 +48,13 @@ func serveVoter(t *testing.T, impl rpc.ServerServer) string {
 	return serveVoterWith(t, impl)
 }
 
+// serveNode is serveVoter for a real Server: a vote that comes in late is still written
+// to the test's directory, which is removed after this.
+func serveNode(t *testing.T, s *Server) string {
+	t.Helper()
+	return serveVoterWith(t, s, grpc.WaitForHandlers(true))
+}
+
 func serveVoterWith(t *testing.T, impl rpc.ServerServer, options ...grpc.ServerOption) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

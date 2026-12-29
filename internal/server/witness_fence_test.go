@@ -112,7 +112,7 @@ func TestTheReannouncementAgesOut(t *testing.T) {
 // connection s already has, which witnessPathClient would otherwise go on reusing.
 func silenceWitness(t *testing.T, s *Server) {
 	t.Helper()
-	s.config.Nodes["c"].WitnessAddress = freeAddr(t)
+	s.config.Nodes["c"].WitnessAddress = goneAddr
 	s.dropWitnessClients(func(string) bool { return true })
 }
 
