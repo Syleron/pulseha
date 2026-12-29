@@ -2260,6 +2260,12 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			if released {
 				s.logger.Info("PROMOTE_ASYNC: Confirmed unreachable node released its floating IPs", "node_id", id)
 				releasedOnRequest = true
+				// It can have said it is Active just before, in answer to a health check that waited
+				// for it as long as this did. Standing down below for that left nobody Active: it has
+				// promised not to elect itself while this node takes over.
+				if mm := s.memberList.GetMemberByID(id); mm != nil && mm.GetStatus() == membership.StatusActive {
+					mm.SetStatus(membership.StatusPassive)
+				}
 				continue
 			}
 
