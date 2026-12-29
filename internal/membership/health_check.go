@@ -92,6 +92,9 @@ type ServerReference interface {
 	// says a peer this node cannot see is still serving them, or a Ruling took
 	// them from this node. Never blocks; empty without a Witness (ADR-0008).
 	WitnessHeldBack() map[string]bool
+	// Asks every other member what it holds and records that; false unless all of them
+	// answered.
+	LearnWhatOthersHold() bool
 	// This node has been out of the cluster and is not done settling with the others what
 	// it still holds (ADR-0010). Lapses by itself.
 	CatchingUp() bool
@@ -1544,9 +1547,6 @@ const viewStableCycles = 3
 // redistribution from multiple nodes can't race.
 func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 	cycles, stable := h.reconcileCounters()
-	if cycles < reconcileGraceCycles {
-		return
-	}
 
 	cfg := h.members.Config()
 	if cfg == nil {
@@ -1563,6 +1563,10 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 	// that. Acting on it took the addresses back from the nodes that had taken them over.
 	if h.server != nil && h.server.CatchingUp() {
 		h.logger.Debug("ACTIVE_CHECK: this node was away, deferring reconciliation until it has caught up")
+		return
+	}
+	if cycles < reconcileGraceCycles {
+		h.placeWhatWasLostAtStart(members)
 		return
 	}
 	if stable < viewStableCycles {
@@ -1582,6 +1586,27 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 
 	// Broadcast so peers converge on the new assignments quickly.
 	if deduped || redistributed || moved {
+		h.broadcastStatuses(members)
+	}
+}
+
+// placeWhatWasLostAtStart redistributes orphaned addresses before the grace period is over, if
+// every other member is up and says what it holds. That is what the grace period waits for. A
+// Coordinator that restarts has let its own addresses go, and no other node places them while it
+// is back: clients lost them for the whole grace period.
+//
+// With one member missing the whole period is waited out. Balancing always waits: nothing is
+// down for that.
+func (h *HealthChecker) placeWhatWasLostAtStart(members map[string]*Member) {
+	for _, m := range members {
+		if m.GetStatus() == StatusUnknown {
+			return
+		}
+	}
+	if h.server == nil || !h.server.LearnWhatOthersHold() {
+		return
+	}
+	if h.redistributeOrphanedIPs(members) {
 		h.broadcastStatuses(members)
 	}
 }

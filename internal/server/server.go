@@ -2987,15 +2987,17 @@ func (s *Server) refreshLocalMonitorExpectedIPs() {
 		return
 	}
 
-	// Get current local node status
-	localID, err := s.config.GetLocalNodeUUID()
+	// Get current local node status. The config is replaced as a whole when a node is removed,
+	// and this runs in the background.
+	cfg := s.currentConfig()
+	localID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
 		s.logger.Error("REFRESH: Failed to get local node ID", "error", err)
 		return
 	}
 
 	member := s.memberList.GetMemberByID(localID)
-	node := s.config.Nodes[localID]
+	node := cfg.Nodes[localID]
 	if member == nil || node == nil {
 		s.logger.Error("REFRESH: Member or node config not found", "member", member != nil, "node", node != nil)
 		return
