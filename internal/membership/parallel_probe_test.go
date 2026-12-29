@@ -145,6 +145,10 @@ func (s *slowBroadcast) BroadcastClusterState(states map[string]MemberStatus, ep
 	return s.stubServer.BroadcastClusterState(states, epoch, leaderID, leases)
 }
 
+func (s *slowBroadcast) BroadcastObservedStates(states map[string]MemberStatus, epoch int64, leaderID string) error {
+	return s.BroadcastClusterState(states, epoch, leaderID, nil)
+}
+
 // LastHCResponse says when a member answered. An answer can now wait behind the
 // broadcast for a member that went first, and dating it from when the pass got to it
 // would hide that much of a silence that had already begun.

@@ -439,3 +439,17 @@ func TestADenialDoesNotWaitForAMemberThatCannotSay(t *testing.T) {
 		}
 	}
 }
+
+// What a pass broadcasts is what it saw. A node that has taken another role since keeps it, which
+// it does not when it is told of a decision.
+func TestAPassBroadcastsWhatItSawAsThat(t *testing.T) {
+	h, peer, role := newDeniedActiveChecker(t)
+	stub := &stubServer{members: h.members}
+	h.server = stub
+	deepCycle(h) // the peer turns out to be Active
+	*role = StatusPassive
+	deepCycle(h) // and then Passive
+	if got := stub.broadcastStates[peer.ID]; got != StatusPassive || stub.decided != 0 {
+		t.Errorf("broadcast the peer as %v, %d times as a decision", got, stub.decided)
+	}
+}

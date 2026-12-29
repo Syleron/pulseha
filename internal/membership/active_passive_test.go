@@ -32,6 +32,7 @@ type stubServer struct {
 	broadcastLeader  string
 	broadcastEpoch   int64
 	broadcastStates  map[string]MemberStatus
+	decided          int // broadcasts that were not of what was observed
 	makePassiveFails bool
 	configReconciles int
 
@@ -87,6 +88,7 @@ func (s *stubServer) GetClusterEpoch() int64 { return s.epoch }
 
 func (s *stubServer) BroadcastClusterState(memberStates map[string]MemberStatus, epoch int64,
 	leaderID string, leases map[string]string) error {
+	s.decided++
 	s.broadcastLeader = leaderID
 	s.broadcastEpoch = epoch
 	s.broadcastStates = make(map[string]MemberStatus, len(memberStates))
@@ -94,6 +96,11 @@ func (s *stubServer) BroadcastClusterState(memberStates map[string]MemberStatus,
 		s.broadcastStates[id] = st
 	}
 	return nil
+}
+
+func (s *stubServer) BroadcastObservedStates(states map[string]MemberStatus, epoch int64, leaderID string) error {
+	s.decided--
+	return s.BroadcastClusterState(states, epoch, leaderID, nil)
 }
 
 func (s *stubServer) GetLeaderID() string             { return s.leaderID }
@@ -257,6 +264,56 @@ func TestEnforceSingleActive(t *testing.T) {
 		}
 		if len(stub.demoted) != 0 {
 			t.Errorf("expected no demotions during grace period, got %v", stub.demoted)
+		}
+	})
+
+	// Two records of Active and one node that is: the other has just handed the group over, and
+	// this node has not heard yet. Demoting by the record took it from the node that had it.
+	t.Run("a node that says it is not Active is not consolidated onto", func(t *testing.T) {
+		for _, role := range []MemberStatus{StatusPassive, StatusMaintenance} {
+			a := newAATestMember("node-a", "host-a", StatusPassive, nil)
+			b := newAATestMember("node-b", "host-b", StatusActive, []string{"10.0.0.1/24", "10.0.0.2/24"})
+			c := newAATestMember("node-c", "host-c", StatusActive, nil)
+			h, stub := newAPTestChecker("node-a", a, b, c)
+			h.deepCheck = func(m *Member) (membershipVerdict, MemberStatus) {
+				if m == b {
+					return membershipConfirmed, role
+				}
+				return membershipConfirmed, StatusActive
+			}
+			if h.enforceSingleActive(h.members.Members) || len(stub.demoted) != 0 {
+				t.Errorf("%v demoted, and only node-c is Active", stub.demoted)
+			}
+
+			// With a third that is Active as well there is something to settle, among those two.
+			d := newAATestMember("node-d", "host-d", StatusActive, []string{"10.0.0.1/24"})
+			h, stub = newAPTestChecker("node-a", a, b, c, d)
+			h.deepCheck = func(m *Member) (membershipVerdict, MemberStatus) {
+				if m == b {
+					return membershipConfirmed, role
+				}
+				return membershipConfirmed, StatusActive
+			}
+			if !h.enforceSingleActive(h.members.Members) || len(stub.demoted) != 1 || stub.demoted[0] != "node-c" {
+				t.Errorf("%v demoted, want node-c: node-d holds more", stub.demoted)
+			}
+			// What is broadcast after it is a decision. The record would make node-b Active, and its
+			// answer would demote it if it has been promoted since.
+			if got, told := stub.broadcastStates["node-b"]; told || stub.decided != 1 {
+				t.Errorf("node-b was told that it is %s, and nothing was decided for it", StatusToString(got))
+			}
+		}
+	})
+
+	t.Run("one that does not answer, or does not say, may be serving", func(t *testing.T) {
+		for _, verdict := range []membershipVerdict{membershipUnverified, membershipConfirmed} {
+			a := newAATestMember("node-a", "host-a", StatusActive, []string{"10.0.0.1/24", "10.0.0.2/24"})
+			b := newAATestMember("node-b", "host-b", StatusActive, nil)
+			h, stub := newAPTestChecker("node-a", a, b)
+			h.deepCheck = func(*Member) (membershipVerdict, MemberStatus) { return verdict, StatusUnknown }
+			if !h.enforceSingleActive(h.members.Members) || len(stub.demoted) != 1 || stub.demoted[0] != "node-b" {
+				t.Errorf("verdict %v: %v demoted, want node-b", verdict, stub.demoted)
+			}
 		}
 	})
 
