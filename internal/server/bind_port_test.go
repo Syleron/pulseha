@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/rpc"
@@ -40,6 +42,70 @@ func TestCreateClusterRefusesAnUnusablePort(t *testing.T) {
 	})
 	if err != nil || !resp.Success {
 		t.Fatalf("a usable port after the refused ones: %v %v", resp, err)
+	}
+}
+
+// The same for an address that another program has, or that this node does not.
+func TestCreateClusterRefusesAnAddressItCannotListenOn(t *testing.T) {
+	s := newCreateClusterTestServer(t)
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	_, port, _ := net.SplitHostPort(other.Addr().String())
+
+	create := func(ip string) *rpc.CreateClusterResponse {
+		t.Helper()
+		resp, err := s.CreateCluster(context.Background(), &rpc.CreateClusterRequest{
+			BindIp: ip, BindPort: port, Mode: "active-passive",
+		})
+		if err != nil {
+			t.Fatalf("CreateCluster: %v", err)
+		}
+		return resp
+	}
+	for _, ip := range []string{"127.0.0.1", "192.0.2.1"} {
+		if resp := create(ip); resp.Success || !strings.Contains(resp.Message, "bind preflight failed") {
+			t.Errorf("%s: success %v, message %q", ip, resp.Success, resp.Message)
+		}
+		if cfg := s.currentConfig(); cfg.ClusterCheck() || cfg.Pulse.ClusterToken != "" {
+			t.Errorf("%s was refused and still left a cluster", ip)
+		}
+	}
+	if saved, _ := os.ReadFile(config.CONFIG_LOCATION); strings.Contains(string(saved), "bind_port") {
+		t.Errorf("a refused cluster was saved: %s", saved)
+	}
+
+	other.Close()
+	if resp := create("127.0.0.1"); !resp.Success {
+		t.Fatalf("once the port is free: %s", resp.Message)
+	}
+}
+
+// Leaving stops the listener with reconfigureMu held. A create that did not wait
+// for it would find its own old port in use.
+func TestCreateClusterWaitsForTheClusterItLeaves(t *testing.T) {
+	s := newCreateClusterTestServer(t)
+	old, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(old.Addr().String())
+	leaving := make(chan struct{})
+	go func() {
+		s.reconfigureMu.Lock()
+		close(leaving)
+		time.Sleep(100 * time.Millisecond)
+		old.Close()
+		s.reconfigureMu.Unlock()
+	}()
+	<-leaving
+	resp, err := s.CreateCluster(context.Background(), &rpc.CreateClusterRequest{
+		BindIp: "127.0.0.1", BindPort: port, Mode: "active-passive",
+	})
+	if err != nil || !resp.Success {
+		t.Fatalf("create while leaving: %v %v", resp, err)
 	}
 }
 

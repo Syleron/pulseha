@@ -5215,6 +5215,10 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	// Serialize with InitiateJoin to prevent a TOCTOU race where both pass
 	// ClusterCheck() concurrently (both see 0 nodes) and both activate as
 	// "first node", producing dual-active in active-passive mode.
+	//
+	// A cluster that this node is just leaving is waited for first, as InitiateJoin does.
+	s.reconfigureMu.Lock()
+	s.reconfigureMu.Unlock() //nolint:staticcheck // only waited for
 	s.clusterInitMu.Lock()
 	defer s.clusterInitMu.Unlock()
 
@@ -5240,6 +5244,10 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 			s.logger.Warn("CreateCluster rejected: unusable bind port", "bind_port", bindPort)
 			return &rpc.CreateClusterResponse{Success: false, Message: "bind port " + err.Error()}, nil
 		}
+	}
+	if err := s.preflightBind(utils.SanitizeIPv6(req.BindIp), bindPort); err != nil {
+		s.logger.Warn("CreateCluster rejected: cannot listen there", "bind_ip", req.BindIp, "bind_port", bindPort, "error", err)
+		return &rpc.CreateClusterResponse{Success: false, Message: "bind preflight failed: " + err.Error()}, nil
 	}
 
 	// Get hostname for certificates
@@ -8049,7 +8057,7 @@ func configMembers(payload []byte) []string {
 
 // checkPort says whether peers can connect to port: a number from 1 to 65535.
 func checkPort(port string) error {
-	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+	if !utils.IsPort(port) {
 		return fmt.Errorf("%q is not a number from 1 to 65535", port)
 	}
 	return nil
