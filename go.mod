@@ -1,6 +1,6 @@
 module github.com/syleron/pulseha
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/charmbracelet/log v1.0.0
