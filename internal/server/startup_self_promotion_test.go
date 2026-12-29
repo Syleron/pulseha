@@ -28,6 +28,9 @@ type incumbentPeer struct {
 	mu          sync.Mutex
 	makePassive int
 	handoffTo   string
+
+	// onMakePassive runs while a release is being asked for, before it is confirmed.
+	onMakePassive func()
 }
 
 func (p *incumbentPeer) HealthCheck(_ context.Context, _ *rpc.HealthCheckRequest) (*rpc.HealthCheckResponse, error) {
@@ -39,6 +42,9 @@ func (p *incumbentPeer) MakePassive(_ context.Context, req *rpc.MakePassiveReque
 	p.makePassive++
 	p.handoffTo = req.HandoffTo
 	p.mu.Unlock()
+	if p.onMakePassive != nil {
+		p.onMakePassive()
+	}
 	return &rpc.MakePassiveResponse{Success: true, Message: "released"}, nil
 }
 
@@ -235,5 +241,46 @@ func releaseIsAHandoff(t *testing.T, role rpc.MemberStatusEnum, force bool) {
 	}
 	if after := s.HandoffInProgress(); after != "" {
 		t.Errorf("still a handoff to %q after the promotion", after)
+	}
+}
+
+// A node that is let run again answers what has been waiting for it in any order. Its answer to
+// a health check, that it is Active, was recorded just before it released. The node taking over
+// then stood down for an Active that no longer was one, while that one kept its promise not to
+// elect itself: nobody was Active for 32s, until the promise lapsed (docs/TEST-PLAN.md #134).
+func TestAnIncumbentIsNotTheActiveOnceItHasReleased(t *testing.T) {
+	s, peer := newSelfPromotionServer(t, rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE)
+	incumbent, local := s.memberList.GetMemberByID(selfPromotePeer), s.memberList.GetMemberByID(selfPromoteLocal)
+	peer.onMakePassive = func() { incumbent.SetStatus(membership.StatusActive) }
+
+	s.performPromotionAsync(selfPromoteLocal, nil, false)
+
+	if n := peer.demotions(); n != 1 {
+		t.Fatalf("the incumbent was asked to release %d times, want once", n)
+	}
+	if got := local.GetStatus(); got != membership.StatusActive {
+		t.Errorf("the node taking over is %s, want Active: the incumbent has released to it", membership.StatusToString(got))
+	}
+	if got := incumbent.GetStatus(); got != membership.StatusPassive {
+		t.Errorf("the incumbent is recorded as %s after it released, want Passive", membership.StatusToString(got))
+	}
+}
+
+// Only the one that released: another that became Active meanwhile is a reason to stand down.
+func TestAPromotionStillStandsDownForAnotherActive(t *testing.T) {
+	s, peer := newSelfPromotionServer(t, rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE)
+	const other = "node-c"
+	s.config.Nodes[other] = &config.Node{Hostname: "node-6", IP: "127.0.0.1", Port: "2"}
+	if err := s.memberList.AddMemberQuiet(other); err != nil {
+		t.Fatal(err)
+	}
+	third := s.memberList.GetMemberByID(other)
+	third.SetStatus(membership.StatusPassive)
+	peer.onMakePassive = func() { third.SetStatus(membership.StatusActive) }
+
+	s.performPromotionAsync(selfPromoteLocal, nil, false)
+
+	if got := s.memberList.GetMemberByID(selfPromoteLocal).GetStatus(); got != membership.StatusPassive {
+		t.Errorf("local status = %s, want Passive: another node became Active", membership.StatusToString(got))
 	}
 }
