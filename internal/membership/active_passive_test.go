@@ -63,6 +63,9 @@ type stubServer struct {
 	// handoff is what HandoffInProgress reports: the target of a handoff this
 	// node is part of, or "" for none.
 	handoff string
+	// othersAnswer is what LearnWhatOthersHold reports, and asked how often it was called.
+	othersAnswer bool
+	asked        int
 
 	// sequence interleaves demotions and announcements in call order, because
 	// consolidation's correctness depends on which came last: an announcement made
@@ -110,6 +113,11 @@ func (s *stubServer) RefreshLocalMonitorExpectedIPs() {}
 func (s *stubServer) RequestConfigReconcile() { s.configReconciles++ }
 
 func (s *stubServer) HandoffInProgress() string { return s.handoff }
+
+func (s *stubServer) LearnWhatOthersHold() bool {
+	s.asked++
+	return s.othersAnswer
+}
 
 func (s *stubServer) AddressesHeldByStranger(plan map[string][]string) map[string]bool {
 	s.planned = plan

@@ -293,30 +293,11 @@ func (s *Server) settleIfAway(now time.Time) {
 
 	// Asking can take as long as the slowest member. An address moved here meanwhile is still
 	// in the answer of the one that had it, and is on nobody else any more.
-	mine, known := local.GetActiveIPs(), make(map[string][]string, len(others))
-	for id := range others {
-		if m := s.memberList.GetMemberByID(id); m != nil {
-			known[id] = m.GetActiveIPs()
-		}
-	}
+	mine := local.GetActiveIPs()
 
 	// Asked whether or not a majority is in sight. The health checks can take several
 	// passes to see a member again, and an answer to this shows it sooner.
-	claims, unable := s.claimsOf(context.Background(), localID, token, others)
-	for _, c := range claims {
-		m := s.memberList.GetMemberByID(c.GetNodeId())
-		if m == nil {
-			continue
-		}
-		m.SetLastResponse(time.Now())
-		// What this node knows of the others is as old as its own list. Also from one that
-		// was away too: it has them up, and as the Coordinator this node would take an
-		// address that nobody seems to hold for a lost one. Not what was recorded since it
-		// was asked: that is newer.
-		if statusOf(c) == membership.StatusActive && slices.Equal(m.GetActiveIPs(), known[c.GetNodeId()]) {
-			m.SetActiveIPs(c.GetActiveIps())
-		}
-	}
+	claims, unable := s.askWhatTheyHold(localID, token, others)
 	if len(claims)+unable+1 < majority {
 		g.heardAt = time.Time{}
 		return
@@ -386,6 +367,49 @@ func countAddresses(byMember map[string][]string) (n int) {
 		n += len(ips)
 	}
 	return n
+}
+
+// askWhatTheyHold is claimsOf, and records what each of them answered.
+func (s *Server) askWhatTheyHold(localID, token string, others map[string]config.Node) (claims []*rpc.MemberClaim, unable int) {
+	known := make(map[string][]string, len(others))
+	for id := range others {
+		if m := s.memberList.GetMemberByID(id); m != nil {
+			known[id] = m.GetActiveIPs()
+		}
+	}
+	claims, unable = s.claimsOf(context.Background(), localID, token, others)
+	for _, c := range claims {
+		m := s.memberList.GetMemberByID(c.GetNodeId())
+		if m == nil {
+			continue
+		}
+		m.SetLastResponse(time.Now())
+		// What this node knows of the others is as old as its own list. Also from one that
+		// was away too: it has them up, and as the Coordinator this node would take an
+		// address that nobody seems to hold for a lost one. Not what was recorded since it
+		// was asked: that is newer.
+		if statusOf(c) == membership.StatusActive && slices.Equal(m.GetActiveIPs(), known[c.GetNodeId()]) {
+			m.SetActiveIPs(c.GetActiveIps())
+		}
+	}
+	return claims, unable
+}
+
+// LearnWhatOthersHold asks every other member what it holds and records it. It reports whether
+// all of them said so. The Witness holds nothing and is not asked.
+func (s *Server) LearnWhatOthersHold() bool {
+	cfg := s.currentConfig()
+	cfg.Lock()
+	localID, token := cfg.Pulse.LocalNode, cfg.Pulse.ClusterToken
+	others := make(map[string]config.Node, len(cfg.Nodes))
+	for id, node := range cfg.Nodes {
+		if id != localID && node != nil && !node.IsWitness() {
+			others[id] = *node
+		}
+	}
+	cfg.Unlock()
+	claims, _ := s.askWhatTheyHold(localID, token, others)
+	return len(claims) == len(others)
 }
 
 // claimsOf asks each member what it holds, all at once. It returns the answers that came,
