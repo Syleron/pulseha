@@ -1559,7 +1559,6 @@ func (s *Server) describeMemberLocked(member *membership.Member, selfReportsAssi
 	}
 
 	ip, port, _ := member.Endpoint()
-	node := s.config.Nodes[member.ID]
 	described := &rpc.Member{
 		Hostname:     health.Hostname,
 		Status:       deriveMemberStatus(health.Status, len(health.ActiveIPs), selfReportsAssignments),
@@ -1569,15 +1568,22 @@ func (s *Server) describeMemberLocked(member *membership.Member, selfReportsAssi
 		Ip:           ip,
 		Port:         port,
 		NodeId:       member.ID,
-		Witness:      node.IsWitness(),
 	}
-	if node != nil {
-		described.WitnessAddress = node.WitnessAddress
-		if node.IsWitness() {
-			described.WitnessTrusted = witnessPathTrusted(s.config.Nodes, s.config.Pulse.TLSRequired())
-		}
-	}
+	s.describeWitnessLocked(described)
 	return described
+}
+
+// describeWitnessLocked fills in described's part in arbitration, from the config.
+func (s *Server) describeWitnessLocked(described *rpc.Member) {
+	node := s.config.Nodes[described.NodeId]
+	if node == nil {
+		return
+	}
+	described.Witness = node.IsWitness()
+	described.WitnessAddress = node.WitnessAddress
+	if node.IsWitness() {
+		described.WitnessTrusted = witnessPathTrusted(s.config.Nodes, s.config.Pulse.TLSRequired())
+	}
 }
 
 // GetClusterStatus returns the current status of all nodes

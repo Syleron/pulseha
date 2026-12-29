@@ -54,6 +54,13 @@ func TestCollectSurvivesAnUnexpectedStat(t *testing.T) {
 	if got.Total != 36 || got.CPUCount != 2 {
 		t.Errorf("total %d of %d CPUs, want 36 of 2", got.Total, got.CPUCount)
 	}
+	got, err = collectCPUStats(strings.NewReader("cpu 1 2 3 4\ncpu0 1\nintr " + strings.Repeat("0 ", 1<<16) + "\n"))
+	if err != nil || got.CPUCount != 1 {
+		t.Errorf("with a very long intr line: %v, %v", got, err)
+	}
+	if got, err = collectCPUStats(strings.NewReader("cpu 1 2 3 4\ncpu\n")); err != nil || got.CPUCount != 0 {
+		t.Errorf("with a CPU line without a number: %v, %v", got, err)
+	}
 	for _, stat := range []string{"", "\n", "cpu\n"} {
 		if _, err := collectCPUStats(strings.NewReader(stat)); err == nil {
 			t.Errorf("no error for %q", stat)

@@ -70,7 +70,7 @@ Omit --node-id to describe the local node.`,
 	return cmd
 }
 
-// nodeDescription is the --json output.
+// nodeDescription is the --json output. ActiveIPs is null when they are not known.
 type nodeDescription struct {
 	client.Member
 	Mode        string              `json:"mode"`
@@ -115,6 +115,9 @@ func translateDescription(resp *rpc.DescribeNodeResponse) nodeDescription {
 		CertificateExpires: resp.CertificateExpires,
 		ReportError:        resp.ReportError,
 	}
+	if d.ActiveIPs == nil && !activeIPsUnknown(resp) {
+		d.IPs, d.ActiveIPs = []string{}, []string{}
+	}
 	for _, on := range resp.Interfaces {
 		d.Interfaces[on.Iface] = on.Groups
 	}
@@ -137,6 +140,19 @@ func translateDescription(resp *rpc.DescribeNodeResponse) nodeDescription {
 	return d
 }
 
+// activeIPsUnknown reports whether no addresses means that nobody could say. In
+// active-passive a node does not know what the Active holds; the Active has to say.
+func activeIPsUnknown(resp *rpc.DescribeNodeResponse) bool {
+	if resp.Report.GetHeld() != nil || len(resp.Member.ActiveIps) > 0 {
+		return false
+	}
+	switch resp.Member.Status {
+	case rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, rpc.MemberStatusEnum_MEMBER_STATUS_UNKNOWN:
+		return true
+	}
+	return false
+}
+
 func printDescription(w io.Writer, d nodeDescription) {
 	fmt.Fprintf(w, "\nNode: %s\n", d.Hostname)
 	fmt.Fprintf(w, "Node ID: %s\n", d.NodeID)
@@ -146,11 +162,7 @@ func printDescription(w io.Writer, d nodeDescription) {
 	fmt.Fprintf(w, "  Mode: %s\n", d.Mode)
 	fmt.Fprintf(w, "  Status: %s\n", d.Status)
 	if d.Witness {
-		trust := "not trusted, so it arbitrates nothing"
-		if d.WitnessTrusted {
-			trust = "trusted"
-		}
-		fmt.Fprintf(w, "  Role: Witness (%s)\n", trust)
+		fmt.Fprintf(w, "  %s\n", witnessLine(d.Member, nil))
 	}
 	fmt.Fprintf(w, "  Maintenance: %s\n", yesNo(d.Maintenance))
 	// Also for a node that is down, where status leaves it out: how long it has
@@ -160,11 +172,19 @@ func printDescription(w io.Writer, d nodeDescription) {
 		last = formatLastResponse(d.LastResponse)
 	}
 	fmt.Fprintf(w, "  Last Response: %s\n", last)
-	limit := "no limit"
-	if d.Capacity > 0 {
-		limit = fmt.Sprintf("limit %d", d.Capacity)
+	held := "N/A"
+	if d.ActiveIPs != nil {
+		held = fmt.Sprint(len(d.ActiveIPs))
 	}
-	fmt.Fprintf(w, "  Active IPs: %d (%s)\n", len(d.ActiveIPs), limit)
+	// Only active-active places addresses by it.
+	if d.Mode == "active-active" {
+		limit := "no limit"
+		if d.Capacity > 0 {
+			limit = fmt.Sprintf("limit %d", d.Capacity)
+		}
+		held += " (" + limit + ")"
+	}
+	fmt.Fprintf(w, "  Active IPs: %s\n", held)
 	for _, ip := range d.ActiveIPs {
 		fmt.Fprintf(w, "    - %s\n", ip)
 	}

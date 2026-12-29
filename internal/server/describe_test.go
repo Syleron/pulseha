@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -13,7 +16,9 @@ import (
 	"github.com/syleron/pulseha/packages/config"
 	"github.com/syleron/pulseha/packages/utils"
 	rpc "github.com/syleron/pulseha/rpc"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -102,6 +107,90 @@ func TestDescribeAnotherNodeAsksIt(t *testing.T) {
 		checkReport(t, resp)
 		if resp.Report.DaemonUptimeSeconds < 3600 {
 			t.Errorf("the report is not node b's: %v", resp.Report)
+		}
+	}
+}
+
+// In active-passive the nodes do not know what the Active holds, as the lab showed.
+func TestDescribeTakesTheAddressesFromTheNodeItself(t *testing.T) {
+	a, b := newVotingServer(t, "a"), newVotingServer(t, "b")
+	a.config.Pulse.Mode, b.config.Pulse.Mode = "active-passive", "active-passive"
+	setVoterAddress(t, a, "b", serveNode(t, b))
+	a.memberList.GetMemberByID("b").SetStatus(membership.StatusActive)
+
+	// b's record of itself is empty, as after an election.
+	b.ipVerificationSnapshot = func() (ipStateLookup, error) {
+		return func(ip string) (bool, string, error) { return ip == "10.0.0.2", "eth0", nil }, nil
+	}
+	resp := describe(t, a, "b")
+	if got := resp.Member.ActiveIps; !slices.Equal(got, []string{"10.0.0.2/32"}) {
+		t.Errorf("node b holds 10.0.0.2/32, described with %v", got)
+	}
+	if resp.Member.Status != rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE || resp.Mode != "active-passive" {
+		t.Errorf("node b is Active, described as %v in %s", resp.Member.Status, resp.Mode)
+	}
+
+	b.ipVerificationSnapshot = func() (ipStateLookup, error) { return nil, errors.New("no netlink") }
+	if resp := describe(t, a, "b"); resp.Report == nil || resp.Report.Held != nil {
+		t.Errorf("addresses that could not be read were reported: %v", resp.Report)
+	}
+}
+
+// Active with no addresses is Standby in active-active, where that is known.
+func TestDescribeStatusFollowsTheMode(t *testing.T) {
+	s := newVotingServer(t, "a")
+	s.ipVerificationSnapshot = func() (ipStateLookup, error) {
+		return func(string) (bool, string, error) { return false, "", nil }, nil
+	}
+	s.memberList.GetMemberByID("a").SetStatus(membership.StatusActive)
+	if got := describe(t, s, "a").Member.Status; got != rpc.MemberStatusEnum_MEMBER_STATUS_STANDBY {
+		t.Errorf("active-active: %v, want standby", got)
+	}
+	s.config.Pulse.Mode = "active-passive"
+	if got := describe(t, s, "a").Member.Status; got != rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE {
+		t.Errorf("active-passive: %v, want active", got)
+	}
+}
+
+// The CLI service is on the cluster listener as well, open to anyone without TLS.
+func TestDescribeIsRefusedOverTheNetwork(t *testing.T) {
+	s := newVotingServer(t, "a")
+	for _, network := range []string{"tcp", "unix"} {
+		address := "127.0.0.1:0"
+		if network == "unix" {
+			dir, err := os.MkdirTemp("", "ph") // t.TempDir is too long for a socket
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			address = filepath.Join(dir, "s")
+		}
+		ln, err := net.Listen(network, address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := grpc.NewServer()
+		rpc.RegisterCLIServer(g, s)
+		go g.Serve(ln)
+		defer g.Stop()
+
+		target := ln.Addr().String()
+		if network == "unix" {
+			target = "unix://" + target
+		}
+		conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := rpc.NewCLIClient(conn).DescribeNode(ctx, &rpc.DescribeNodeRequest{})
+		if network == "unix" && (err != nil || resp.Report == nil) {
+			t.Errorf("refused on the node itself: %v, %v", resp, err)
+		}
+		if network == "tcp" && status.Code(err) != codes.PermissionDenied {
+			t.Errorf("answered over the network: %v, %v", resp, err)
 		}
 	}
 }
@@ -245,4 +334,18 @@ type askedNode struct {
 func (n askedNode) ReportNode(ctx context.Context, req *rpc.ReportNodeRequest) (*rpc.NodeReport, error) {
 	close(n.asked)
 	return silentNode{}.ReportNode(ctx, req)
+}
+
+func TestStatusStillListsAddresses(t *testing.T) {
+	s := newVotingServer(t, "a")
+	s.memberList.GetMemberByID("b").ActiveIPs = []string{"10.0.0.1/32"}
+	resp, err := s.Status(context.Background(), &rpc.StatusRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range resp.Members {
+		if want := m.NodeId == "b"; (len(m.ActiveIps) == 1) != want {
+			t.Errorf("node %s holds %v", m.NodeId, m.ActiveIps)
+		}
+	}
 }

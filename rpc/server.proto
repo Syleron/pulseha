@@ -502,6 +502,15 @@ message NodeReport {
     LoadAverage load = 8;
     optional uint64 memory_total_bytes = 9;
     optional uint64 memory_used_bytes = 10;
+    // Unset when the node could not read its interfaces.
+    HeldAddresses held = 11;
+}
+
+// The floating IPs that are on a node's interfaces, whatever its record of itself
+// says: in active-passive that record can be empty on a node that holds them all,
+// and the other nodes have none (docs/adr/0001-standby-is-active-active-only.md).
+message HeldAddresses {
+    repeated string ips = 1;
 }
 
 message LoadAverage {

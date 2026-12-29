@@ -92,6 +92,8 @@ func usedBetween(before, after *Stats) (float64, error) {
 
 func collectCPUStats(out io.Reader) (*Stats, error) {
 	scanner := bufio.NewScanner(out)
+	// The line after the CPUs, "intr", outgrows the default on a machine with many interrupts.
+	scanner.Buffer(nil, 4<<20)
 	var cpu Stats
 	cpuStats := []cpuStat{
 		{"user", &cpu.User},
@@ -125,11 +127,13 @@ func collectCPUStats(out io.Reader) (*Stats, error) {
 	}
 	cpu.Total -= cpu.Guest
 	cpu.Total -= cpu.GuestNice
+	// One line for each CPU follows, and what comes after them is of no interest.
 	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "cpu") && unicode.IsDigit(rune(line[3])) {
-			cpu.CPUCount++
+		number, isCPU := strings.CutPrefix(scanner.Text(), "cpu")
+		if !isCPU || number == "" || !unicode.IsDigit(rune(number[0])) {
+			break
 		}
+		cpu.CPUCount++
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan error for /proc/stat: %s", err)

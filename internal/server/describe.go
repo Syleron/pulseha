@@ -18,6 +18,7 @@ import (
 	"github.com/syleron/pulseha/packages/utils"
 	rpc "github.com/syleron/pulseha/rpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -31,7 +32,14 @@ const (
 
 // DescribeNode implements CLI.DescribeNode. What this node knows of the target is
 // answered in any case: a node that does not answer is one worth describing.
+//
+// Only for pulsectl on this node. The CLI service is on the cluster listener too,
+// where a cluster without TLS would give anyone the report that ReportNode gives
+// only to members.
 func (s *Server) DescribeNode(ctx context.Context, req *rpc.DescribeNodeRequest) (*rpc.DescribeNodeResponse, error) {
+	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil && p.Addr.Network() != "unix" {
+		return nil, status.Error(codes.PermissionDenied, "a node is described only on the node that is asked, not over the network")
+	}
 	resp, target := s.describeFromConfig(req.NodeId)
 	if !resp.Success {
 		return resp, nil
@@ -42,7 +50,12 @@ func (s *Server) DescribeNode(ctx context.Context, req *rpc.DescribeNodeRequest)
 	if err != nil {
 		resp.ReportError = err.Error()
 	}
-	resp.Report = report
+	if report != nil {
+		resp.Report = report
+		if report.Held != nil {
+			resp.Member.ActiveIps = report.Held.Ips
+		}
+	}
 	return resp, nil
 }
 
@@ -84,7 +97,8 @@ func (s *Server) describeFromConfig(identifier string) (*rpc.DescribeNodeRespons
 		return refuse(fmt.Sprintf("node %s not found in config", identifier))
 	}
 
-	described := &rpc.Member{Hostname: node.Hostname, NodeId: id, Ip: node.IP, Port: node.Port, Witness: node.IsWitness()}
+	described := &rpc.Member{Hostname: node.Hostname, NodeId: id, Ip: node.IP, Port: node.Port}
+	s.describeWitnessLocked(described)
 	if member := s.memberList.GetMemberByID(id); member != nil {
 		described = s.describeMemberLocked(member, s.config.Pulse.Mode == "active-active")
 	}
@@ -182,6 +196,11 @@ func (s *Server) ownReport(ctx context.Context) *rpc.NodeReport {
 		s.logger.Debug("Left out of this node's report", "value", what, "error", err)
 	}
 
+	if held, err := s.heldFloatingIPs(); err != nil {
+		unread("held addresses", err)
+	} else {
+		report.Held = &rpc.HeldAddresses{Ips: held}
+	}
 	if percent, count, err := cpu.Usage(ctx, cpuSample); err != nil {
 		unread("cpu", err)
 	} else {
@@ -210,4 +229,30 @@ func (s *Server) ownReport(ctx context.Context) *rpc.NodeReport {
 		report.UptimeSeconds = &seconds
 	}
 	return report
+}
+
+// heldFloatingIPs is which of the cluster's floating IPs are on this node's
+// interfaces, sorted.
+func (s *Server) heldFloatingIPs() ([]string, error) {
+	cfg, err := s.voteConfig()
+	if err != nil {
+		return nil, err
+	}
+	lookup, err := s.localAddresses()
+	if err != nil {
+		return nil, err
+	}
+	var held []string
+	for _, ips := range cfg.Groups {
+		for _, ip := range ips {
+			address, _, _ := strings.Cut(ip, "/")
+			if on, _, err := lookup(address); err != nil {
+				return nil, err
+			} else if on {
+				held = append(held, ip)
+			}
+		}
+	}
+	slices.Sort(held)
+	return slices.Compact(held), nil
 }

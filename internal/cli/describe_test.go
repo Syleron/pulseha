@@ -80,12 +80,14 @@ func TestDescribePrintsANodeThatGaveNoReport(t *testing.T) {
 	resp.Member.Status = rpc.MemberStatusEnum_MEMBER_STATUS_UNKNOWN
 	resp.Member.LastResponse = time.Now().Add(-time.Hour).Format(time.RFC3339)
 	resp.Capacity, resp.Interfaces, resp.CertificateExpires = 0, nil, ""
+	resp.Maintenance = true
 
 	out := printed(resp)
 	wantLines(t, out,
 		"  Status: Unknown",
 		"  Active IPs: 2 (no limit)",
 		"  Groups: None",
+		"  Maintenance: yes",
 		"  TLS Certificate: None",
 		"No report from the node itself: the node did not answer within 5s",
 	)
@@ -94,6 +96,35 @@ func TestDescribePrintsANodeThatGaveNoReport(t *testing.T) {
 	}
 	if strings.Contains(out, "Machine:") {
 		t.Errorf("prints a machine nobody reported on:\n%s", out)
+	}
+}
+
+// In active-passive only the Active knows what it holds, so "0" would be wrong
+// for one that could not be asked.
+func TestDescribeDoesNotSayAnUnaskedActiveHoldsNothing(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status rpc.MemberStatusEnum
+		report *rpc.NodeReport
+		print  string
+		json   string
+	}{
+		{"active, not asked", rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, nil, "N/A", `"active_ips":null`},
+		{"down", rpc.MemberStatusEnum_MEMBER_STATUS_UNKNOWN, nil, "N/A", `"active_ips":null`},
+		{"active, says none", rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, &rpc.NodeReport{Held: &rpc.HeldAddresses{}}, "0", `"active_ips":[]`},
+		{"active, could not read them", rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE, &rpc.NodeReport{}, "N/A", `"active_ips":null`},
+		{"passive, not asked", rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE, nil, "0", `"active_ips":[]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := describedNode()
+			resp.Mode, resp.Report = "active-passive", tt.report
+			resp.Member.Status, resp.Member.ActiveIps = tt.status, nil
+			wantLines(t, printed(resp), "  Active IPs: "+tt.print) // no limit: only active-active has one
+			output, err := json.Marshal(translateDescription(resp))
+			if err != nil || !strings.Contains(string(output), tt.json) {
+				t.Errorf("want %s in %s (%v)", tt.json, output, err)
+			}
+		})
 	}
 }
 
@@ -120,5 +151,17 @@ func TestDescribeDoesNotShowAnUnreadValueAsZero(t *testing.T) {
 	}
 	if got["hostname"] != "lb-1" || got["status"] != "Active" {
 		t.Errorf("the member's own fields are not at the top level: %s", output)
+	}
+}
+
+func TestDescribeAWitness(t *testing.T) {
+	resp := describedNode()
+	resp.Member.Witness, resp.Member.WitnessTrusted = true, true
+	resp.Member.Status = rpc.MemberStatusEnum_MEMBER_STATUS_WITNESS
+	wantLines(t, printed(resp), "  Status: Witness", "  Witness: arbitrating")
+
+	resp.Member.Status = rpc.MemberStatusEnum_MEMBER_STATUS_UNKNOWN
+	if out := printed(resp); !strings.Contains(out, "  Witness: down") {
+		t.Errorf("does not say that the Witness is down:\n%s", out)
 	}
 }
