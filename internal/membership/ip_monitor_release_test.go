@@ -2,8 +2,53 @@ package membership
 
 import (
 	"errors"
+	"slices"
 	"testing"
 )
+
+func neverExpected(string, string) bool { return false }
+
+// A placement claims an address and leaves it alone if it is up. One that is claimed after the
+// pass chose it was reported as placed, then taken down, and dropped from the node's claim.
+func TestAnAddressClaimedDuringTheReleaseIsKept(t *testing.T) {
+	const ip, other = "10.0.0.1/24", "10.0.0.2/24"
+	for _, tc := range []struct {
+		name    string
+		claimed string // when the placement claims ip
+		upErr   error
+		want    []string
+	}{
+		{"before the bring-down", "before", nil, []string{"down " + other}},
+		{"during the bring-down", "during", nil, []string{"down " + ip, "up " + ip, "down " + other}},
+		{"during the bring-down, and it cannot be put back", "during", errors.New("no such device"), []string{"down " + ip, "up " + ip, "down " + other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var did []string
+			claimed := tc.claimed == "before"
+			attempts := releaseSurplusFloatingIPs(map[string][]string{"eth0": {ip, other}},
+				func(_, a string) bool { return true },
+				func(_, a string) bool { return a == ip && claimed },
+				func(_, a string) error {
+					did = append(did, "down "+a)
+					claimed = true
+					return nil
+				},
+				func(_, a string) error {
+					did = append(did, "up "+a)
+					return tc.upErr
+				})
+			if !slices.Equal(did, tc.want) {
+				t.Errorf("did %v, want %v", did, tc.want)
+			}
+			if len(attempts) != 2 || !attempts[0].Kept || attempts[0].Err != tc.upErr || attempts[1].Kept {
+				t.Errorf("attempts = %+v", attempts)
+			}
+			if got := releasedForBookkeeping(attempts); !slices.Equal(got, []string{other}) {
+				t.Errorf("dropped from the claim: %v, want only %s", got, other)
+			}
+		})
+	}
+}
 
 // Regression for docs/TEST-PLAN.md defect #41. The release pass chose its
 // surplus set from an inventory snapshot taken at the top of the enforce tick,
@@ -26,7 +71,7 @@ func TestReleaseSkipsAnAddressThatHasAlreadyGone(t *testing.T) {
 		return nil
 	}
 
-	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, bringDown)
+	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, neverExpected, bringDown, nil)
 
 	if len(attempted) != 1 || attempted[0] != "10.0.0.2/24" {
 		t.Errorf("brought down %v, want only 10.0.0.2/24 — an address that has "+
@@ -61,7 +106,7 @@ func TestReleaseTreatsALostRaceAsANoOpRatherThanAFailure(t *testing.T) {
 		return errors.New("unable to bring down ip: cannot assign requested address")
 	}
 
-	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, bringDown)
+	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, neverExpected, bringDown, nil)
 
 	if len(attempts) != 1 {
 		t.Fatalf("got %d outcomes, want 1", len(attempts))
@@ -84,7 +129,7 @@ func TestReleaseReportsAFailureForAnAddressStillHeld(t *testing.T) {
 	wantErr := errors.New("permission denied")
 	bringDown := func(iface, ip string) error { return wantErr }
 
-	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, bringDown)
+	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, neverExpected, bringDown, nil)
 
 	if len(attempts) != 1 {
 		t.Fatalf("got %d outcomes, want 1", len(attempts))

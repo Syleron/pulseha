@@ -3,8 +3,10 @@
 package membership
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -673,6 +675,7 @@ func (m *IPMonitor) releaseUnassignedIPs(localID string) {
 	if member == nil {
 		return
 	}
+	claimed := member.GetActiveIPs()
 	expectations := m.deriveExpectedIPs(localID, member)
 	if expectations == nil {
 		return // the config lost this node since the check above
@@ -687,9 +690,25 @@ func (m *IPMonitor) releaseUnassignedIPs(localID string) {
 		m.ForgetExpectedIPs(iface, ips)
 	}
 
-	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, network.BringIPdown)
+	expected := func(iface, ip string) bool {
+		return slices.Contains(m.deriveExpectedIPs(localID, member)[iface], ip)
+	}
+	bringUp := func(iface, ip string) error {
+		if !m.localIsActive(localID) {
+			return errors.New("this node is no longer Active")
+		}
+		return network.BringIPup(iface, ip)
+	}
+	attempts := releaseSurplusFloatingIPs(surplus, stillHeld, expected, network.BringIPdown, bringUp)
 	for _, attempt := range attempts {
 		switch {
+		case attempt.Kept && attempt.Err != nil:
+			// It is in the expectations, so a later pass brings it up.
+			m.logger.Error("ENFORCE: failed to put back a floating IP this node was given while releasing it",
+				"ip", attempt.IP, "iface", attempt.Iface, "error", attempt.Err)
+		case attempt.Kept:
+			m.logger.Info("ENFORCE: keeping a floating IP this node was given meanwhile",
+				"ip", attempt.IP, "iface", attempt.Iface)
 		case attempt.Vanished:
 			// Nothing to do and nothing wrong: the address left before this pass
 			// reached it, which is the state the pass was trying to produce.
@@ -705,7 +724,13 @@ func (m *IPMonitor) releaseUnassignedIPs(localID string) {
 	// node's own assignment list that the addresses are gone. Without this the
 	// list only ever grows: a released address is still reported as held and
 	// still counted as this node's load (docs/TEST-PLAN.md defect #58).
-	if released := releasedForBookkeeping(attempts); len(released) > 0 {
+	//
+	// Only what was on it when the surplus was chosen, and is still not expected: one
+	// that was added since is an address this node has just been given.
+	released := releasedForBookkeeping(slices.DeleteFunc(attempts, func(a releaseAttempt) bool {
+		return !slices.Contains(claimed, a.IP) || expected(a.Iface, a.IP)
+	}))
+	if len(released) > 0 {
 		if localMember := m.members.GetMemberByID(localID); localMember != nil {
 			localMember.RemoveActiveIPs(released)
 			m.logger.Info("ENFORCE: dropped released floating IPs from this node's assignments",
