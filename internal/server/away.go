@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"maps"
 	"net/netip"
 	"slices"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"github.com/syleron/pulseha/internal/client"
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/packages/config"
+	"github.com/syleron/pulseha/packages/network"
 	"github.com/syleron/pulseha/packages/pulselock"
 	"github.com/syleron/pulseha/rpc"
 	"google.golang.org/grpc/codes"
@@ -410,7 +412,8 @@ func (s *Server) askWhatTheyHold(localID, token string, others map[string]config
 }
 
 // LearnWhatOthersHold asks every other member what it holds and records it. It reports whether
-// all of them said so. The Witness holds nothing and is not asked.
+// all of them said so. The Witness holds nothing and is not asked. Neither is a member that is
+// Unknown: waiting for it would hold up the takeover of its addresses.
 func (s *Server) LearnWhatOthersHold() bool {
 	cfg := s.currentConfig()
 	cfg.Lock()
@@ -422,8 +425,39 @@ func (s *Server) LearnWhatOthersHold() bool {
 		}
 	}
 	cfg.Unlock()
+	all := len(others)
+	maps.DeleteFunc(others, func(id string, _ config.Node) bool {
+		m := s.memberList.GetMemberByID(id)
+		return m != nil && m.GetStatus() == membership.StatusUnknown
+	})
 	claims, _ := s.askWhatTheyHold(localID, token, others)
-	return len(claims) == len(others)
+	return len(claims) == all
+}
+
+// ReleaseRemoved takes addresses down on this node that are in no group any more.
+func (s *Server) ReleaseRemoved(ips []string) {
+	inventory, err := network.BuildIPInventory()
+	if err != nil {
+		s.logger.Error("Cannot release removed addresses without knowing where they are up", "error", err)
+		return
+	}
+	heldOn := ipInventoryLookup(inventory)
+	byIface := make(map[string][]string)
+	var gone []string
+	for _, ip := range ips {
+		if held, iface := heldOn(ip); held {
+			byIface[iface] = append(byIface[iface], ip)
+		} else {
+			gone = append(gone, ip)
+		}
+	}
+	if len(gone) > 0 {
+		s.recordVerifiedIPs(s.currentConfig().Pulse.LocalNode, gone, false)
+	}
+	for iface, ips := range byIface {
+		// It logs what it could not take down, and that is tried again.
+		_, _ = s.BringDownIP(context.Background(), &rpc.DownIpRequest{Iface: iface, Ips: ips})
+	}
 }
 
 // claimsOf asks each member what it holds, all at once. It returns the answers that came,

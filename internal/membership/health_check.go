@@ -92,9 +92,11 @@ type ServerReference interface {
 	// says a peer this node cannot see is still serving them, or a Ruling took
 	// them from this node. Never blocks; empty without a Witness (ADR-0008).
 	WitnessHeldBack() map[string]bool
-	// Asks every other member what it holds and records that; false unless all of them
-	// answered.
+	// Asks every other member that is up what it holds and records that; false unless all
+	// of them answered.
 	LearnWhatOthersHold() bool
+	// Takes addresses down on this node that are in no group any more.
+	ReleaseRemoved(ips []string)
 	// This node has been out of the cluster and is not done settling with the others what
 	// it still holds (ADR-0010). Lapses by itself.
 	CatchingUp() bool
@@ -255,6 +257,14 @@ type HealthChecker struct {
 	// While a pass is running later ticks skip it rather than queue behind it, so
 	// a slow peer cannot accumulate goroutines.
 	reconcileInFlight atomic.Bool
+
+	// configuredSince is when a pass first found each address in the config, and zero for
+	// those the first pass found. See newAddressGrace.
+	configuredMu    pulselock.Mutex
+	configuredSince map[string]time.Time
+	// removedHeld has the addresses that have left the config, with since when this node has
+	// held each one all the same, zero if it does not. See releaseRemoved.
+	removedHeld map[string]time.Time
 
 	// ipPresence reports whether an address is up on a local interface. Overridden
 	// in tests; nil means read the real interfaces.
@@ -1558,10 +1568,13 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 	if cfg == nil {
 		return
 	}
+	// Whoever is Coordinator: the role can come to this node at any time.
+	h.noteConfigured(cfg)
 	localID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
 		return
 	}
+	h.releaseRemoved(cfg, members[localID])
 	if clusterCoordinator(members, h.failoverGrace()) != localID {
 		return
 	}
@@ -1582,11 +1595,14 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 	}
 
 	deduped := h.resolveDuplicateAssignments(members)
-	redistributed := h.redistributeOrphanedIPs(members)
+	redistributed, refused := h.redistributeOrphanedIPs(members)
 	// Placing takes some 4 seconds, and a node that is back by then can have the role again.
 	// Two that both move addresses undo each other's moves while they are being announced.
+	//
+	// Nor while addresses are lost that the vote did not pass for. Any new epoch in the middle
+	// of a vote ends it, and it is repeated on the next pass, which a move holds up as long.
 	moved := false
-	if !redistributed || clusterCoordinator(members, h.failoverGrace()) == localID {
+	if !refused && (!redistributed || clusterCoordinator(members, h.failoverGrace()) == localID) {
 		moved = h.rebalanceActiveActive(members)
 	}
 
@@ -1612,7 +1628,7 @@ func (h *HealthChecker) placeWhatWasLostAtStart(members map[string]*Member) {
 	if h.server == nil || !h.server.LearnWhatOthersHold() {
 		return
 	}
-	if h.redistributeOrphanedIPs(members) {
+	if placed, _ := h.placeOrphanedIPs(members); placed {
 		h.broadcastStatuses(members)
 	}
 }
@@ -1834,10 +1850,116 @@ func (h *HealthChecker) resolveDuplicateAssignments(members map[string]*Member) 
 	return resolved
 }
 
+// newAddressGrace is how long an address that has just been configured is left to the node it
+// was given to. `add-ip` picks that node itself and tells it up to a quarter of a second
+// later; until then nobody holds the address, and it looks like a lost one.
+const newAddressGrace = 3 * time.Second
+
+// noteConfigured records since when each address has been in the config.
+func (h *HealthChecker) noteConfigured(cfg *config.Config) {
+	cfg.Lock()
+	var ips []string
+	for _, group := range cfg.Groups {
+		ips = append(ips, group...)
+	}
+	cfg.Unlock()
+
+	h.configuredMu.Lock()
+	defer h.configuredMu.Unlock()
+	var added time.Time // what the first pass finds is not new
+	if h.configuredSince != nil {
+		added = time.Now()
+	}
+	since := make(map[string]time.Time, len(ips))
+	for _, ip := range ips {
+		known, ok := h.configuredSince[ip]
+		if !ok {
+			known = added
+		}
+		since[ip] = known
+	}
+	for ip := range h.configuredSince {
+		if _, still := since[ip]; !still {
+			if h.removedHeld == nil {
+				h.removedHeld = make(map[string]time.Time)
+			}
+			h.removedHeld[ip] = time.Time{}
+		}
+	}
+	for ip := range since {
+		delete(h.removedHeld, ip)
+	}
+	h.configuredSince = since
+}
+
+// removedAddressGrace is how long this node goes on holding an address that is no longer in
+// its config. One that is added again can be given to it just before the config says so.
+const removedAddressGrace = 5 * time.Second
+
+// releaseRemoved takes down the addresses this node holds that have been removed from the
+// config. `remove-ip` has them released first and removes them after that. A Coordinator that
+// had not heard of the removal saw them as lost in between and placed them again, and as they
+// are in no group any more, no enforce pass ever took them down.
+func (h *HealthChecker) releaseRemoved(cfg *config.Config, local *Member) {
+	if h.server == nil || local == nil {
+		return
+	}
+	cfg.Lock()
+	known := cfg.Nodes[local.ID] != nil
+	cfg.Unlock()
+	if !known {
+		return // a config without this node does not say what it should hold
+	}
+	held := local.GetActiveIPs()
+
+	h.configuredMu.Lock()
+	var release []string
+	for ip, since := range h.removedHeld {
+		switch {
+		case !slices.Contains(held, ip):
+			h.removedHeld[ip] = time.Time{}
+		case since.IsZero():
+			h.removedHeld[ip] = time.Now()
+		case time.Since(since) >= removedAddressGrace:
+			release = append(release, ip)
+		}
+	}
+	h.configuredMu.Unlock()
+
+	if len(release) > 0 {
+		slices.Sort(release)
+		h.logger.Warn("ACTIVE_CHECK: releasing addresses that were removed from the config", "ips", release)
+		h.server.ReleaseRemoved(release)
+	}
+}
+
+// justConfigured reports whether ip may still be on its way to the node it was given to.
+func (h *HealthChecker) justConfigured(ip string) bool {
+	h.configuredMu.Lock()
+	defer h.configuredMu.Unlock()
+	return time.Since(h.configuredSince[ip]) < newAddressGrace
+}
+
 // redistributeOrphanedIPs reassigns group IPs that no healthy node currently
 // hosts — IPs stranded on failed nodes or lost entirely (e.g. a node
-// rebooted and came back empty). Returns true if anything was redistributed.
-func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool {
+// rebooted and came back empty). Returns whether anything was redistributed, and whether
+// the vote on it was lost.
+//
+// The members that are up are asked first. What this node has recorded of them is as old as
+// their last broadcast, some seconds, and an address one of them was given since then was
+// placed on a second node. The one that holds it votes against that, and is outvoted.
+func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) (placed, refused bool) {
+	if len(h.orphanedIPs(members)) == 0 {
+		return false, false
+	}
+	if h.server != nil {
+		h.server.LearnWhatOthersHold()
+	}
+	return h.placeOrphanedIPs(members)
+}
+
+// orphanedIPs returns the group IPs that no healthy node hosts, as far as this node knows.
+func (h *HealthChecker) orphanedIPs(members map[string]*Member) []string {
 	// Collect IPs hosted by healthy nodes; clear stranded assignments from
 	// failed nodes so their IPs count as orphaned.
 	//
@@ -1849,7 +1971,7 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 	// (docs/TEST-PLAN.md defects #2/#26).
 	cfg := h.members.Config()
 	if cfg == nil {
-		return false
+		return nil
 	}
 	grace := h.failoverGrace()
 	hosted := make(map[string]bool)
@@ -1871,7 +1993,7 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 		member.mu.Unlock()
 	}
 
-	orphaned := orphanedGroupIPs(cfg.Groups, hosted)
+	orphaned := slices.DeleteFunc(orphanedGroupIPs(cfg.Groups, hosted), h.justConfigured)
 	// An address is orphaned when no node this one can see holds it. The Witness
 	// can see further: what it says a peer is still serving is not orphaned, only
 	// cut off from here, and taking it would make an overlap to rule on.
@@ -1889,8 +2011,14 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 			orphaned = kept
 		}
 	}
+	return orphaned
+}
+
+// placeOrphanedIPs is redistributeOrphanedIPs without asking the others first.
+func (h *HealthChecker) placeOrphanedIPs(members map[string]*Member) (placed, refused bool) {
+	orphaned := h.orphanedIPs(members)
 	if len(orphaned) == 0 {
-		return false
+		return false, false
 	}
 
 	// Quorum-gate redistribution the same way partial IP failures are, so a
@@ -1898,7 +2026,7 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 	approved, ok := h.approvedRedistribution(orphaned)
 	if !ok {
 		h.logger.Warn("ACTIVE_CHECK: quorum vote failed, not redistributing orphaned IPs")
-		return false
+		return false, true
 	}
 	orphaned = approved
 
@@ -1913,16 +2041,16 @@ func (h *HealthChecker) redistributeOrphanedIPs(members map[string]*Member) bool
 		}
 		orphaned = slices.DeleteFunc(orphaned, func(ip string) bool { return held[ip] })
 		if len(orphaned) == 0 {
-			return false
+			return false, false
 		}
 	}
 
 	h.logger.Warnf("ACTIVE_CHECK: redistributing %d orphaned floating IP(s)", len(orphaned))
 	if err := h.members.Place(plan, func() { h.broadcastStatuses(members) }); err != nil {
 		h.logger.Error("ACTIVE_CHECK: failed to redistribute orphaned IPs", "error", err)
-		return false
+		return false, false
 	}
-	return true
+	return true, false
 }
 
 // orphanedGroupIPs returns all configured group IPs not present in hosted,

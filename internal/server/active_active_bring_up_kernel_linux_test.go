@@ -108,6 +108,7 @@ func TestActiveActiveBringUpKernel(t *testing.T) {
 	t.Run("added while a pass is running", func(t *testing.T) { addWhileEnforcing(t, iface) })
 	t.Run("an address removed meanwhile", func(t *testing.T) { removeWhileBringingUp(t, iface) })
 	t.Run("an address that comes up while leaving", func(t *testing.T) { leaveWhileBringingUp(t, iface) })
+	t.Run("an address no longer in any group", func(t *testing.T) { releaseWhatWasRemoved(t, iface) })
 }
 
 // Found as a rare failure of the test above. A failed bring-up leaves its address up and
@@ -181,6 +182,32 @@ func addWhileEnforcing(t *testing.T, iface string) {
 	}
 	if !slices.Contains(local.GetActiveIPs(), ip) {
 		t.Errorf("%s is not in the node's claim", ip)
+	}
+}
+
+// No enforce pass takes down an address that is in no group. The health check does.
+func releaseWhatWasRemoved(t *testing.T, iface string) {
+	s := newVotingServer(t, "a")
+	t.Cleanup(s.ipMonitor.Stop)
+	const kept, removed, gone = "10.254.82.1/24", "10.254.82.2/24", "10.254.82.3/24"
+	s.config.Groups = map[string][]string{"group": {kept}}
+	s.config.Nodes["a"].IPGroups = map[string][]string{iface: {"group"}}
+	local := s.memberList.GetMemberByID("a")
+	local.SetClaim(membership.Claim{Status: membership.StatusActive, ActiveIPs: []string{kept, removed, gone}})
+	for _, ip := range []string{kept, removed} {
+		if err := network.BringIPup(iface, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.ReleaseRemoved([]string{removed, gone})
+	time.Sleep(200 * time.Millisecond) // the pass that woke
+	for ip, want := range map[string]bool{kept: true, removed: false} {
+		if held, _, err := network.CheckIfIPExists(ip); err != nil || held != want {
+			t.Errorf("%s is up: %v, want %v (%v)", ip, held, want, err)
+		}
+	}
+	if got := local.GetActiveIPs(); !slices.Equal(got, []string{kept}) {
+		t.Errorf("claim = %v, want %s", got, kept)
 	}
 }
 

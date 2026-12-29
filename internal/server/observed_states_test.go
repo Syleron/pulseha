@@ -133,6 +133,47 @@ func TestAPeersViewIsTakenInActiveActive(t *testing.T) {
 	}
 }
 
+// Found on real daemons: the first address a Passive node was given went down again within
+// milliseconds, and for 4s, because a peer's health check had seen it Passive just before
+// (docs/TEST-PLAN.md #141).
+func TestAPeersOldViewDoesNotTakeAnAddressJustGivenAway(t *testing.T) {
+	const ip = "10.0.0.1/24"
+	given := func(t *testing.T) (*Server, *membership.Member, func([]string)) {
+		s, ml := newConfigSyncTestServer(t, "me", "other")
+		s.config.Pulse.Mode = "active-active"
+		refusingPeers(s)
+		me := ml.GetMemberByID("me")
+		me.SetStatus(membership.StatusPassive)
+		takeBack := s.claimBeforePlacing(s.config, []string{ip})
+		if me.GetStatus() != membership.StatusActive {
+			t.Fatal("setup: it is not Active with an address")
+		}
+		return s, me, takeBack
+	}
+	for name, tc := range map[string]struct {
+		kind string
+		do   func(*Server, func([]string))
+		want membership.MemberStatus
+	}{
+		"seen by a peer":               {seen, func(*Server, func([]string)) {}, membership.StatusActive},
+		"decided by a peer":            {decided, func(*Server, func([]string)) {}, membership.StatusPassive},
+		"seen by a peer long after it": {seen, func(s *Server, _ func([]string)) { ageOwnRole(s, time.Hour) }, membership.StatusPassive},
+		"it did not come up":           {seen, func(s *Server, takeBack func([]string)) { takeBack([]string{ip}) }, membership.StatusPassive},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, me, takeBack := given(t)
+			tc.do(s, takeBack)
+			got := tellOwnRole(t, s, "me", membership.StatusPassive, tc.kind)
+			if got != tc.want {
+				t.Errorf("%s, want %s", membership.StatusToString(got), membership.StatusToString(tc.want))
+			}
+			if held := slices.Contains(me.GetActiveIPs(), ip); held != (tc.want == membership.StatusActive) {
+				t.Errorf("claims %v", me.GetActiveIPs())
+			}
+		})
+	}
+}
+
 // The same broadcast, sent just before an election is won, arrives while the addresses come up.
 func TestAPeersOldViewDoesNotDemoteANodeThatWasJustPromoted(t *testing.T) {
 	s, ml := newConfigSyncTestServer(t, "me", "other")

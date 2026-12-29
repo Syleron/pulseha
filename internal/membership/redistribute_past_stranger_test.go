@@ -30,7 +30,7 @@ func TestAddressesAStrangerStillHoldsAreNotSharedOut(t *testing.T) {
 			}
 			stub.heldByStranger = tc.held
 
-			if acted := h.redistributeOrphanedIPs(h.members.MembersSnapshot()); acted != tc.acted {
+			if acted, _ := h.redistributeOrphanedIPs(h.members.MembersSnapshot()); acted != tc.acted {
 				t.Errorf("acted = %v, want %v", acted, tc.acted)
 			}
 

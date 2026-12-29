@@ -66,6 +66,8 @@ type stubServer struct {
 	// othersAnswer is what LearnWhatOthersHold reports, and asked how often it was called.
 	othersAnswer bool
 	asked        int
+	onAsk        func() // what they answer
+	released     []string
 
 	// sequence interleaves demotions and announcements in call order, because
 	// consolidation's correctness depends on which came last: an announcement made
@@ -114,8 +116,13 @@ func (s *stubServer) RequestConfigReconcile() { s.configReconciles++ }
 
 func (s *stubServer) HandoffInProgress() string { return s.handoff }
 
+func (s *stubServer) ReleaseRemoved(ips []string) { s.released = append(s.released, ips...) }
+
 func (s *stubServer) LearnWhatOthersHold() bool {
 	s.asked++
+	if s.onAsk != nil {
+		s.onAsk()
+	}
 	return s.othersAnswer
 }
 
