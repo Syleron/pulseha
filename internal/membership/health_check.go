@@ -234,6 +234,12 @@ type HealthChecker struct {
 	// being reported Unknown.
 	membershipRetry map[string]bool
 
+	// dialFailed is nodes that did not answer the last dial. One that is unresolved and answers
+	// the next was out of reach and is back, and is asked at once: after a cut has healed, two
+	// Actives both hold every address until the coordinator sees the other. A wedged daemon goes
+	// on answering, so it is not in here and stays on the scheduled cadence.
+	dialFailed map[string]bool
+
 	// deepCheck is checkClusterMembership, indirected so a test can drive each
 	// verdict without a peer to answer it. Same reason IPMonitor indirects
 	// enforce and now: the real thing needs a network, and what needs testing
@@ -267,6 +273,7 @@ func NewHealthChecker(members *MemberList, logger *log.Logger) *HealthChecker {
 		membershipCheckFailed: make(map[string]bool),
 		membershipUnresolved:  make(map[string]bool),
 		membershipRetry:       make(map[string]bool),
+		dialFailed:            make(map[string]bool),
 	}
 }
 
@@ -482,9 +489,12 @@ func (h *HealthChecker) performHealthChecks() {
 		askRole := !deep && (wasUnknown || unconfirmed) && passCfg != nil && passCfg.Pulse.Mode == "active-passive" &&
 			!h.membershipCheckFailed[member.ID] && !h.membershipUnresolved[member.ID]
 
+		// And one the last deep check could not be completed for, if it is back; see dialFailed.
+		isBack := !deep && h.membershipUnresolved[member.ID] && h.dialFailed[member.ID]
+
 		probing++
 		go func(member *Member) {
-			probe := h.probeMember(member, deep, askRole)
+			probe := h.probeMember(member, deep, askRole || isBack)
 			probe.wasUnknown = wasUnknown
 			probes <- probe
 		}(member)
@@ -506,6 +516,10 @@ func (h *HealthChecker) performHealthChecks() {
 		probe := <-probes
 		member, isReachable := probe.member, probe.reachable
 		wasUnknown, reportedRole, responseTime := probe.wasUnknown, probe.role, probe.took
+
+		if probe.dialled {
+			h.dialFailed[member.ID] = !probe.dialAnswered
+		}
 
 		if probe.deep {
 			// One-shot. A node that stays unresolved falls back to the
@@ -850,6 +864,9 @@ type memberProbe struct {
 	// handoffTo is the target of a handoff the peer says it is part of; empty when none.
 	handoffTo string
 	reachable bool
+	// dialled is whether the peer was dialled, and dialAnswered whether it answered that.
+	dialled, dialAnswered bool
+
 	asked, at time.Time // when the check started and finished
 	took      time.Duration
 }
@@ -867,8 +884,9 @@ func (h *HealthChecker) probeMember(member *Member, deep, askRole bool) memberPr
 	if !deep {
 		h.logger.Debugf("About to check connectivity for %s (IP:%s Port:%s)", member.Hostname, member.IP, member.Port)
 		probe.reachable = h.checkNodeConnectivity(member)
+		probe.dialled, probe.dialAnswered = true, probe.reachable
 		if askRole && probe.reachable {
-			h.logger.Debugf("Node %s answers but its role is unknown; asking for it now", member.Hostname)
+			h.logger.Debugf("Node %s answers; asking for its cluster and role now", member.Hostname)
 			probe.deep = true
 		}
 	}
