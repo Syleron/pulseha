@@ -33,6 +33,7 @@ import (
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/internal/server"
 	"github.com/syleron/pulseha/packages/config"
+	"github.com/syleron/pulseha/packages/utils"
 )
 
 var (
@@ -41,6 +42,7 @@ var (
 )
 
 func main() {
+	utils.SetVersion(Version, Build)
 
 	// Draw logo
 	buildStr := "unknown"

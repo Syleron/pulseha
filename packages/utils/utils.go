@@ -30,11 +30,22 @@ import (
 	"time"
 )
 
-// Version information - can be overridden at build time
+// Version information. The build sets it in package main of each binary, which
+// passes it on with SetVersion; a binary built without it keeps these.
 var (
 	Version = "development"
 	Build   = "unknown"
 )
+
+// SetVersion records what the build set, leaving alone what it did not.
+func SetVersion(version, build string) {
+	if version != "" {
+		Version = version
+	}
+	if build != "" {
+		Build = build
+	}
+}
 
 /*
 *
