@@ -749,16 +749,14 @@ func (m *MemberList) ForgetMember(id string) {
 
 // GetMemberByIdentifier returns a member by either node ID or hostname
 func (m *MemberList) GetMemberByIdentifier(identifier string) *Member {
-	m.RLock()
-	defer m.RUnlock()
 	// First try by ID
-	if member, exists := m.Members[identifier]; exists {
+	if member := m.GetMemberByID(identifier); member != nil {
 		return member
 	}
 
 	// Then try by hostname
-	for _, member := range m.Members {
-		if member.Hostname == identifier {
+	for _, member := range m.MembersSnapshot() {
+		if _, _, hostname := member.Endpoint(); hostname == identifier {
 			return member
 		}
 	}

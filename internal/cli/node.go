@@ -25,6 +25,7 @@ func NewNodeCmd() *cobra.Command {
 		newNodeRemoveCmd(),
 		newNodeMaintenanceCmd(),
 		newNodeCapacityCmd(),
+		newNodeDescribeCmd(),
 	)
 
 	return cmd

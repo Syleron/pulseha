@@ -60,21 +60,23 @@ func verifyIPBatch(iface string, ips []string, up bool, lookup func(string) (boo
 type ipStateLookup func(string) (bool, string, error)
 
 func (s *Server) verifyLocalIPBatch(iface string, ips []string, up bool) ([]string, []string) {
-	var lookup ipStateLookup
-	if s.ipVerificationSnapshot != nil {
-		var err error
-		lookup, err = s.ipVerificationSnapshot()
-		if err != nil {
-			return nil, append([]string(nil), ips...)
-		}
-	} else {
-		inv, err := network.BuildIPInventory()
-		if err != nil {
-			return nil, append([]string(nil), ips...)
-		}
-		lookup = inv.Exists
+	lookup, err := s.localAddresses()
+	if err != nil {
+		return nil, append([]string(nil), ips...)
 	}
 	return verifyIPBatch(iface, ips, up, lookup)
+}
+
+// localAddresses reads which addresses are on this node's interfaces now.
+func (s *Server) localAddresses() (ipStateLookup, error) {
+	if s.ipVerificationSnapshot != nil {
+		return s.ipVerificationSnapshot()
+	}
+	inv, err := network.BuildIPInventory()
+	if err != nil {
+		return nil, err
+	}
+	return inv.Exists, nil
 }
 
 // Validate the complete partition of requested addresses before trusting even a

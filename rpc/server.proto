@@ -65,6 +65,9 @@ service CLI {
     // Node capacity (max floating IPs a node may host)
     rpc SetCapacity(SetCapacityRequest) returns (SetCapacityResponse) {}
 
+    // One node in detail: what the cluster knows of it, and its own report
+    rpc DescribeNode(DescribeNodeRequest) returns (DescribeNodeResponse) {}
+
     // Quorum info (read-only)
     rpc GetVotingSessions(GetVotingSessionsRequest) returns (GetVotingSessionsResponse) {}
     rpc GetVotingSessionDetails(GetVotingSessionDetailsRequest) returns (GetVotingSessionDetailsResponse) {}
@@ -99,6 +102,8 @@ service Server {
     // cluster's Witness also reports each peer as obtained by a round-trip made
     // for this report. See WitnessReportResponse.
     rpc WitnessReport(WitnessReportRequest) returns (WitnessReportResponse) {}
+    // The responder's build and the state of its machine. See NodeReport.
+    rpc ReportNode(ReportNodeRequest) returns (NodeReport) {}
 }
 
 // Join Request/Response
@@ -447,6 +452,71 @@ message SetCapacityRequest {
 message SetCapacityResponse {
     bool success = 1;
     string message = 2;
+}
+
+// Describe Node Request/Response
+message DescribeNodeRequest {
+    string node_id = 1; // optional: target node UUID or hostname; defaults to local node if empty
+}
+
+message DescribeNodeResponse {
+    bool success = 1;
+    string message = 2;
+    // The rest up to certificate_expires is what the asked node knows of the
+    // target, so it is there whether or not the target answers.
+    Member member = 3;
+    string mode = 4;
+    bool maintenance = 5;
+    int32 capacity = 6; // max floating IPs the node may host; 0 = unlimited
+    repeated InterfaceGroups interfaces = 7;
+    // RFC3339; empty when the config holds no certificate for the node. For
+    // information only: a node is trusted by its key, whatever the date
+    // (docs/adr/0007-a-cluster-starts-on-required-and-its-identity-never-renews.md).
+    string certificate_expires = 8;
+    // The target's own report, or why there is none.
+    NodeReport report = 9;
+    string report_error = 10;
+}
+
+// The groups assigned to one interface of a node.
+message InterfaceGroups {
+    string iface = 1;
+    repeated string groups = 2;
+}
+
+message ReportNodeRequest {
+    string initiator_id = 1;
+    string cluster_token = 2;
+}
+
+// What a node says about itself. A value it could not read is left unset rather
+// than sent as zero, which would read as an idle machine.
+message NodeReport {
+    string version = 1;
+    string build = 2;
+    int64 daemon_uptime_seconds = 3;
+    optional uint64 daemon_memory_bytes = 4; // resident
+    optional int64 uptime_seconds = 5;
+    optional double cpu_percent = 6; // of all CPUs together, over a short sample
+    optional int32 cpu_count = 7;
+    LoadAverage load = 8;
+    optional uint64 memory_total_bytes = 9;
+    optional uint64 memory_used_bytes = 10;
+    // Unset when the node could not read its interfaces.
+    HeldAddresses held = 11;
+}
+
+// The floating IPs that are on a node's interfaces, whatever its record of itself
+// says: in active-passive that record can be empty on a node that holds them all,
+// and the other nodes have none (docs/adr/0001-standby-is-active-active-only.md).
+message HeldAddresses {
+    repeated string ips = 1;
+}
+
+message LoadAverage {
+    double one = 1;
+    double five = 2;
+    double fifteen = 3;
 }
 
 // Read Config Request/Response
