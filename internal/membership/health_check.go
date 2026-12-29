@@ -663,6 +663,12 @@ func (h *HealthChecker) performHealthChecks() {
 		// Floating IP health checks are disabled; failover decisions are based solely on node health
 	}
 
+	// A promise not to elect during a handoff ends when another member is seen Active, and that
+	// is only noticed by asking. The member can be gone again by the next election.
+	if h.server != nil {
+		_ = h.server.HandoffInProgress()
+	}
+
 	// Last, because what they are recorded as is broadcast below at the next epoch, and the pass
 	// can have taken seconds since they were asked.
 	if len(denied) > 0 {
