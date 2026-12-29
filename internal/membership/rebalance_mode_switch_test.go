@@ -35,7 +35,7 @@ func TestRebalancingStopsWhenTheModeIsSwitched(t *testing.T) {
 			stub.onFailover = func(string, []string) { moves++; switchMode() }
 
 			switchMode()
-			h.rebalanceActiveActive(h.members.MembersSnapshot())
+			h.rebalanceActiveActive(h.members.MembersSnapshot(), nil)
 
 			if moves != tc.want {
 				t.Errorf("%d moves, want %d", moves, tc.want)
