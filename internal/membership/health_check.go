@@ -2149,6 +2149,11 @@ func (h *HealthChecker) electNewActiveNode() {
 				h.logger.Info("ELECTION: Active node appeared, election succeeded")
 				return
 			}
+			// It can have become Active and been lost since the last look, or been lost before.
+			if !h.leavesElectionToAnother(localNodeID) {
+				h.logger.Info("ELECTION: The node this one left the election to is gone, starting over")
+				return
+			}
 		}
 
 		h.logger.Warn("ELECTION: No active node appeared within timeout. Coordinator may have failed during election. Next health check cycle will recalculate coordinator.")
@@ -2183,6 +2188,17 @@ func (h *HealthChecker) electNewActiveNode() {
 
 	// Every automatic path shares the vote gate and the non-forced RPC path.
 	h.tryAutomaticPromotion(bestCandidate)
+}
+
+// leavesElectionToAnother reports whether an available node comes before localNodeID in the order
+// calculateElectionBackoffWithRole goes by.
+func (h *HealthChecker) leavesElectionToAnother(localNodeID string) bool {
+	for id, m := range h.members.CandidatesSnapshot() {
+		if id < localNodeID && m.GetStatus() == StatusPassive {
+			return true
+		}
+	}
+	return false
 }
 
 // findElectionCoordinator returns the ID of the node that should coordinate elections
@@ -2373,7 +2389,7 @@ func (h *HealthChecker) emergencyFallback() {
 // findActiveNode returns the current active node
 func (h *HealthChecker) findActiveNode() *Member {
 	for _, member := range h.members.MembersSnapshot() {
-		if member.Status == StatusActive {
+		if member.GetStatus() == StatusActive {
 			return member
 		}
 	}
