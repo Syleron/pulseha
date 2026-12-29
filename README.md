@@ -425,7 +425,7 @@ Some code is Linux-only (`//go:build linux`), so a race run on macOS does not co
 `make testrace` on Linux, or in a container:
 
 ```bash
-docker run --rm -v "$PWD":/src -w /src golang:1.26.12 make testrace
+docker run --rm -v "$PWD":/src -w /src golang:1.27.5 make testrace
 ```
 
 A local three-node cluster for manual testing:
