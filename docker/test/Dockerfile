@@ -1,5 +1,5 @@
 # Keep the builder aligned with go.mod.
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 
 # Install build dependencies
 RUN apk add --no-cache git make gcc musl-dev linux-headers
