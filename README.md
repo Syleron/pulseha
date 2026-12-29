@@ -275,10 +275,17 @@ pulsectl node maintenance --node-id <ID>            # take a node out of service
 pulsectl node maintenance --disable --node-id <ID>  # and back in
 pulsectl node capacity 50 --node-id <ID>            # cap the addresses it may hold (0 = no cap)
 
+pulsectl node describe --node-id <ID>      # one node in detail (--json for machine-readable output)
+
 pulsectl cluster network resync            # re-read the node's interfaces
 ```
 
-`maintenance` and `capacity` act on the local node when `--node-id` is omitted.
+`maintenance`, `capacity` and `describe` act on the local node when `--node-id` is omitted.
+
+`describe` shows what the cluster knows of a node (status, addresses and their limit, groups,
+certificate) and the node's own report: its PulseHA version, how long it has been running, and the
+machine's CPU usage, load, memory and uptime. A node that is down, or on a version too old to report,
+is still described, with the reason its own report is missing.
 
 ### Status
 

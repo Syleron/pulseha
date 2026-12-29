@@ -18,11 +18,13 @@ package cpu
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -55,6 +57,39 @@ func Get() (*Stats, error) {
 	return collectCPUStats(file)
 }
 
+// Usage watches the CPUs for d and returns how much of their time was used, in
+// percent of all of them together, and how many there are.
+func Usage(ctx context.Context, d time.Duration) (percent float64, count int, err error) {
+	before, err := Get()
+	if err != nil {
+		return 0, 0, err
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0, 0, ctx.Err()
+	case <-timer.C:
+	}
+	after, err := Get()
+	if err != nil {
+		return 0, 0, err
+	}
+	percent, err = usedBetween(before, after)
+	return percent, after.CPUCount, err
+}
+
+// usedBetween counts waiting for a disk as idle. The counters are
+// compared as floats because the kernel's iowait can go down.
+func usedBetween(before, after *Stats) (float64, error) {
+	total := float64(after.Total) - float64(before.Total)
+	if total <= 0 {
+		return 0, fmt.Errorf("no CPU time passed between two reads of /proc/stat")
+	}
+	idle := float64(after.Idle) + float64(after.Iowait) - float64(before.Idle) - float64(before.Iowait)
+	return min(max(100*(total-idle)/total, 0), 100), nil
+}
+
 func collectCPUStats(out io.Reader) (*Stats, error) {
 	scanner := bufio.NewScanner(out)
 	var cpu Stats
@@ -73,7 +108,12 @@ func collectCPUStats(out io.Reader) (*Stats, error) {
 	if !scanner.Scan() {
 		return nil, fmt.Errorf("failed to scan /proc/stat")
 	}
-	valStrs := strings.Fields(scanner.Text())[1:]
+	fields := strings.Fields(scanner.Text())
+	if len(fields) < 2 {
+		return nil, fmt.Errorf("unexpected first line in /proc/stat")
+	}
+	// A kernel that adds a column is no reason to fail, or to run off cpuStats.
+	valStrs := fields[1:min(len(fields), len(cpuStats)+1)]
 	cpu.StatCount = len(valStrs)
 	for i, valStr := range valStrs {
 		val, err := strconv.ParseUint(valStr, 10, 64)

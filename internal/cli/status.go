@@ -71,37 +71,7 @@ func translateStatusResponse(resp *rpc.StatusResponse) (*client.ClusterStatus, e
 		Mode:    mode,
 	}
 	for i, m := range resp.Members {
-		s := "Unknown"
-		switch m.Status {
-		case rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE:
-			s = "Active"
-		case rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE:
-			s = "Passive"
-		case rpc.MemberStatusEnum_MEMBER_STATUS_MAINTENANCE:
-			s = "Maintenance"
-		case rpc.MemberStatusEnum_MEMBER_STATUS_STANDBY:
-			s = "Standby"
-		case rpc.MemberStatusEnum_MEMBER_STATUS_WITNESS:
-			s = "Witness"
-		}
-
-		nodeID := m.NodeId
-
-		status.Members[i] = client.Member{
-			Hostname:     m.Hostname,
-			NodeID:       nodeID,
-			IP:           m.Ip,
-			Port:         m.Port,
-			Status:       s,
-			IPs:          m.ActiveIps,
-			ActiveIPs:    m.ActiveIps,
-			LastResponse: m.LastResponse,
-			Latency:      m.Latency,
-			Witness:      m.Witness,
-
-			WitnessAddress: m.WitnessAddress,
-			WitnessTrusted: m.WitnessTrusted,
-		}
+		status.Members[i] = translateMember(m)
 	}
 	for _, g := range resp.Groups {
 		gi := client.GroupInfo{Name: g.Name, IPs: g.Ips}
@@ -111,6 +81,38 @@ func translateStatusResponse(resp *rpc.StatusResponse) (*client.ClusterStatus, e
 		status.Groups = append(status.Groups, gi)
 	}
 	return status, nil
+}
+
+func translateMember(m *rpc.Member) client.Member {
+	s := "Unknown"
+	switch m.Status {
+	case rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE:
+		s = "Active"
+	case rpc.MemberStatusEnum_MEMBER_STATUS_PASSIVE:
+		s = "Passive"
+	case rpc.MemberStatusEnum_MEMBER_STATUS_MAINTENANCE:
+		s = "Maintenance"
+	case rpc.MemberStatusEnum_MEMBER_STATUS_STANDBY:
+		s = "Standby"
+	case rpc.MemberStatusEnum_MEMBER_STATUS_WITNESS:
+		s = "Witness"
+	}
+
+	return client.Member{
+		Hostname:     m.Hostname,
+		NodeID:       m.NodeId,
+		IP:           m.Ip,
+		Port:         m.Port,
+		Status:       s,
+		IPs:          m.ActiveIps,
+		ActiveIPs:    m.ActiveIps,
+		LastResponse: m.LastResponse,
+		Latency:      m.Latency,
+		Witness:      m.Witness,
+
+		WitnessAddress: m.WitnessAddress,
+		WitnessTrusted: m.WitnessTrusted,
+	}
 }
 
 func calculateClusterHealth(members []client.Member) string {
@@ -179,15 +181,7 @@ func printClusterStatus(status *client.ClusterStatus) error {
 			fmt.Printf("Last Response: N/A\n")
 			fmt.Printf("Latency: N/A\n")
 		} else {
-			if t, err := time.Parse(time.RFC3339, member.LastResponse); err == nil {
-				ago := time.Since(t).Round(time.Second)
-				if ago < 0 {
-					ago = -ago
-				}
-				fmt.Printf("Last Response: %s (%s ago)\n", t.Local().Format("15:04:05 2006-01-02"), ago)
-			} else {
-				fmt.Printf("Last Response: %s\n", member.LastResponse)
-			}
+			fmt.Printf("Last Response: %s\n", formatLastResponse(member.LastResponse))
 			if member.Latency != "" {
 				fmt.Printf("Latency: %s\n", member.Latency)
 			}
@@ -248,6 +242,16 @@ func printClusterStatus(status *client.ClusterStatus) error {
 	}
 
 	return nil
+}
+
+// formatLastResponse says when a member last answered, and how long ago that is.
+func formatLastResponse(rfc3339 string) string {
+	t, err := time.Parse(time.RFC3339, rfc3339)
+	if err != nil {
+		return rfc3339
+	}
+	ago := time.Since(t).Round(time.Second).Abs()
+	return fmt.Sprintf("%s (%s ago)", t.Local().Format("15:04:05 2006-01-02"), ago)
 }
 
 // witnessLine is what status says about a member's part in arbitration, or ""

@@ -171,6 +171,9 @@ type Server struct {
 	// ownRole is when this node was last promoted or demoted. See ownRole.
 	ownRole ownRole
 
+	// startedAt is when this server was made, which the daemon does once as it starts.
+	startedAt time.Time
+
 	pulselock.RWMutex
 	config      *config.Config
 	logger      *log.Logger
@@ -452,6 +455,7 @@ func NewServer(cfg *config.Config, logger *log.Logger, memberList *membership.Me
 	memberList.SetIPMonitor(ipMonitor)
 	// Create server
 	s := &Server{
+		startedAt:     time.Now(),
 		config:        cfg,
 		logger:        logger,
 		memberList:    memberList,
@@ -1541,6 +1545,41 @@ func deriveMemberStatus(status membership.MemberStatus, assignedIPs int, selfRep
 	}
 }
 
+// describeMemberLocked is what this node knows of member. The caller holds the server lock.
+func (s *Server) describeMemberLocked(member *membership.Member, selfReportsAssignments bool) *rpc.Member {
+	health := member.GetHealthStatus()
+
+	// The stored time, not time.Now(). This reported "now" for any member
+	// that had ever responded, so a node unreachable for days showed a last
+	// response of a moment ago — the one field an operator would use to tell
+	// a blip from a corpse, carrying no information at all.
+	lastResp := ""
+	if !health.LastResponse.IsZero() {
+		lastResp = health.LastResponse.Format(time.RFC3339)
+	}
+
+	ip, port, _ := member.Endpoint()
+	node := s.config.Nodes[member.ID]
+	described := &rpc.Member{
+		Hostname:     health.Hostname,
+		Status:       deriveMemberStatus(health.Status, len(health.ActiveIPs), selfReportsAssignments),
+		ActiveIps:    health.ActiveIPs,
+		LastResponse: lastResp,
+		Latency:      health.Latency,
+		Ip:           ip,
+		Port:         port,
+		NodeId:       member.ID,
+		Witness:      node.IsWitness(),
+	}
+	if node != nil {
+		described.WitnessAddress = node.WitnessAddress
+		if node.IsWitness() {
+			described.WitnessTrusted = witnessPathTrusted(s.config.Nodes, s.config.Pulse.TLSRequired())
+		}
+	}
+	return described
+}
+
 // GetClusterStatus returns the current status of all nodes
 func (s *Server) GetClusterStatus(ctx context.Context, req *rpc.StatusRequest) (*rpc.StatusResponse, error) {
 	s.RLock()
@@ -1553,36 +1592,7 @@ func (s *Server) GetClusterStatus(ctx context.Context, req *rpc.StatusRequest) (
 	var members []*rpc.Member
 	membersSnapshot := s.memberList.MembersSnapshot()
 	for _, member := range membersSnapshot {
-		health := member.GetHealthStatus()
-		st := deriveMemberStatus(health.Status, len(health.ActiveIPs), selfReportsAssignments)
-
-		// The stored time, not time.Now(). This reported "now" for any member
-		// that had ever responded, so a node unreachable for days showed a last
-		// response of a moment ago — the one field an operator would use to tell
-		// a blip from a corpse, carrying no information at all.
-		lastResp := ""
-		if !health.LastResponse.IsZero() {
-			lastResp = health.LastResponse.Format(time.RFC3339)
-		}
-
-		ip, port, _ := member.Endpoint()
-		members = append(members, &rpc.Member{
-			Hostname:     health.Hostname,
-			Status:       st,
-			ActiveIps:    health.ActiveIPs,
-			LastResponse: lastResp,
-			Latency:      health.Latency,
-			Ip:           ip,
-			Port:         port,
-			NodeId:       member.ID,
-			Witness:      s.config.Nodes[member.ID].IsWitness(),
-		})
-		if node := s.config.Nodes[member.ID]; node != nil {
-			members[len(members)-1].WitnessAddress = node.WitnessAddress
-			if node.IsWitness() {
-				members[len(members)-1].WitnessTrusted = witnessPathTrusted(s.config.Nodes, s.config.Pulse.TLSRequired())
-			}
-		}
+		members = append(members, s.describeMemberLocked(member, selfReportsAssignments))
 	}
 
 	// Build groups information from server config so clients don't need local config
