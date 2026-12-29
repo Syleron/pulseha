@@ -1040,3 +1040,32 @@ func TestOnlyWhatThisNodeHasIsAnnounced(t *testing.T) {
 		t.Errorf("announces %v; want only %s on eth7", got, x)
 	}
 }
+
+// What a Coordinator that has only started asks before it places anything.
+func TestLearnWhatOthersHold(t *testing.T) {
+	const x, y, z = "10.0.0.1/24", "10.0.0.2/24", "10.0.0.3/24"
+	fresh := func() *Server {
+		a := newAwayCluster(t, map[string][]string{"a": nil, "b": {x, y}, "c": {z}})["a"]
+		if len(heldBy(a, "b"))+len(heldBy(a, "c")) != 0 {
+			t.Fatal("setup: a knows already")
+		}
+		return a
+	}
+
+	a := fresh()
+	if !a.LearnWhatOthersHold() {
+		t.Error("everybody answered, and it says not")
+	}
+	if b, c := heldBy(a, "b"), heldBy(a, "c"); !slices.Equal(b, []string{x, y}) || !slices.Equal(c, []string{z}) {
+		t.Errorf("a has b holding %v and c holding %v; want what they answered", b, c)
+	}
+
+	for name, addr := range map[string]string{"hangs": silentAddress(t), "is down": "127.0.0.1:1",
+		"is on a build that cannot say": serveVoter(t, &rpc.UnimplementedServerServer{})} {
+		a := fresh()
+		setVoterAddress(t, a, "c", addr)
+		if a.LearnWhatOthersHold() {
+			t.Errorf("c %s, and it says that everybody answered", name)
+		}
+	}
+}
