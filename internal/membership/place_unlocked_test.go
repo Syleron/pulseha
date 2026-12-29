@@ -142,7 +142,7 @@ func TestNodesBecomingActiveAreToldOfEachOtherBeforeTheyAreAsked(t *testing.T) {
 			server := &tellingServer{asked: asked}
 			h.server = server
 
-			if !h.redistributeOrphanedIPs(ml.MembersSnapshot()) {
+			if placed, _ := h.redistributeOrphanedIPs(ml.MembersSnapshot()); !placed {
 				t.Fatal("nothing was redistributed")
 			}
 

@@ -51,7 +51,10 @@ may be serving, and still counts.
 - **A role from before a mode switch does not count as just taken.** The config of the switch goes out
   twice, once by the broadcaster, which does not know that the roles in it were decided, and the second
   one to arrive is not read.
-- **Active-passive only.** In active-active the Coordinator's view settles who is Active, and several are.
+- **In active-active, only a node that was just given an address refuses, and only to become Passive.** The
+  Coordinator's view settles who is Active there, and several are. But the first address a Passive node
+  is given makes it Active, and a peer that saw it Passive just before took that address down again for
+  4s (TEST-PLAN #141).
 - **Silence is not a denial.** A node that is stuck can have all its addresses up.
 
 ## Considered options

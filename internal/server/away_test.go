@@ -1068,4 +1068,19 @@ func TestLearnWhatOthersHold(t *testing.T) {
 			t.Errorf("c %s, and it says that everybody answered", name)
 		}
 	}
+
+	// Waiting for a member that is known to be down would hold up the takeover.
+	a = fresh()
+	setVoterAddress(t, a, "c", silentAddress(t))
+	a.memberList.GetMemberByID("c").SetStatus(membership.StatusUnknown)
+	start := time.Now()
+	if a.LearnWhatOthersHold() {
+		t.Error("c is down, and it says that everybody answered")
+	}
+	if took := time.Since(start); took > awayAskTimeout/2 {
+		t.Errorf("waited %s for a member that is down", took)
+	}
+	if b := heldBy(a, "b"); !slices.Equal(b, []string{x, y}) {
+		t.Errorf("a has b holding %v", b)
+	}
 }

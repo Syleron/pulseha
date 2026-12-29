@@ -255,7 +255,7 @@ func TestRedistributeOrphanedIPsWaitsOutTheFailoverLimit(t *testing.T) {
 	ml := newAATestMemberList(cfg, busy, peer)
 	h := NewHealthChecker(ml, log.New(io.Discard))
 
-	if h.redistributeOrphanedIPs(ml.Members) {
+	if placed, _ := h.redistributeOrphanedIPs(ml.Members); placed {
 		t.Error("expected no redistribution while the silent node is inside the failover limit")
 	}
 	if len(busy.ActiveIPs) != 2 {

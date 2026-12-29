@@ -4137,6 +4137,9 @@ func (s *Server) bringUpGroupIPOnPeers(targets []peerBringUpTarget, ips []string
 // address stayed up on the interface, `pulsectl status` still listed it under
 // Active IPs, and no group listed it at all.
 //
+// In active-active the Coordinator can still place it again between the two, until it has the
+// new config. The health check that finds it is what releases it then (releaseRemoved).
+//
 // Going through BringDownIP rather than calling network.BringIPdown directly is
 // the other half of that report. The direct call maintained neither the
 // monitor's expectation set nor member.ActiveIPs, so even a release that worked
@@ -6368,6 +6371,9 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			// broadcast, or the end of the handoff window, settles its role.
 			receivingHandoff := s.receivingHandoff(syncLocalID)
 			mayRefuse := observed && statesCfg.Pulse.Mode == "active-passive"
+			// In active-active only a node that was given an address a moment ago, which made
+			// it Active: what a peer saw before that took the address down again.
+			mayRefuseAsHolder := observed && statesCfg.Pulse.Mode == "active-active"
 			roleStaysNewFor := s.demotionTimeout()
 
 			for id, st := range incomingMemberStates {
@@ -6460,7 +6466,9 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 						if st != current.Status {
 							// Asked here and not before: a demotion can come in until the
 							// member's lock is held.
-							if mayRefuse && s.ownRoleIsNewerThan(roleStaysNewFor) {
+							refuse := mayRefuse || mayRefuseAsHolder && st == membership.StatusPassive &&
+								current.Status == membership.StatusActive && len(current.ActiveIPs) > 0
+							if refuse && s.ownRoleIsNewerThan(roleStaysNewFor) {
 								s.logger.Info("CONFIG_SYNC: Ignoring what a peer last saw this node as; its role has just changed",
 									"local", membership.StatusToString(current.Status),
 									"peer_claims", membership.StatusToString(st), "epoch", incomingEpoch)
@@ -7408,6 +7416,7 @@ func (s *Server) claimBeforePlacing(cfg *config.Config, ips []string) (takeBack 
 		before = current
 		promoted = current.Status == membership.StatusPassive || current.Status == membership.StatusUnknown
 		if promoted {
+			s.noteOwnRole()
 			current.Status = membership.StatusActive
 		}
 		return current.WithAddresses(ips...), true
