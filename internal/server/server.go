@@ -1825,6 +1825,10 @@ func (s *Server) rollBackUnverifiedAdditions(iface string, failed []string) {
 // reachable and reports itself Active (GitHub #276).
 var errIncumbentIsActive = errors.New("incumbent is reachable and reports itself Active")
 
+// errNotAskedYet is confirmPeerReleasedIPs' answer, when onlyIfSilent, for a member
+// that can be asked to release later.
+var errNotAskedYet = errors.New("answers, and has not been asked to release yet")
+
 // peerRoleProbeTimeout bounds the role question confirmPeerReleasedIPs asks
 // before MakePassive. The health checker's deep check uses the same 2s.
 const peerRoleProbeTimeout = 2 * time.Second
@@ -1854,7 +1858,10 @@ func peerReportsActive(cfg *config.Config, nodeID string, resp *rpc.HealthCheckR
 	return resp.Status == rpc.MemberStatusEnum_MEMBER_STATUS_ACTIVE
 }
 
-func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID, targetID string) (released bool, provablyDown bool, err error) {
+//
+// With onlyIfSilent, a peer that answers and is not Active is not asked to release: the
+// result is errNotAskedYet.
+func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID, targetID string, onlyIfSilent bool) (released bool, provablyDown bool, err error) {
 	cfg := s.currentConfig()
 	node := cfg.Nodes[nodeID]
 	if node == nil {
@@ -1939,6 +1946,9 @@ func (s *Server) confirmPeerReleasedIPs(ctx context.Context, nodeID, targetID st
 			return false, false, fmt.Errorf("%w, and %w", why, held)
 		}
 		return false, true, why
+	}
+	if onlyIfSilent && healthErr == nil {
+		return false, false, errNotAskedYet
 	}
 
 	resp, err := remoteClient.Server().MakePassive(ctx, &rpc.MakePassiveRequest{NodeId: nodeID, HandoffTo: targetID})
@@ -2229,7 +2239,17 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 	// group (docs/TEST-PLAN.md TC-6).
 	releasedOnRequest := false
 	if prevActiveID == "" && len(unconfirmedIncumbents) > 0 {
-		for _, id := range unconfirmedIncumbents {
+		// A member that does not answer can stop this promotion, so those are asked first. The
+		// others would have released by then: the Active for nothing, and the rest with a promise
+		// not to elect while this node takes over, which it does not.
+		//
+		// So a return from this loop has nothing to undo, and must not put back the states from
+		// before it: another promotion can have finished while this one was asking, and this node
+		// would drop the group it had just taken.
+		first := len(unconfirmedIncumbents)
+		var incumbents []string // Active, and to be demoted because the promotion is forced
+		for i := 0; i < len(unconfirmedIncumbents); i++ {
+			id := unconfirmedIncumbents[i]
 			// Must be bounded: without a deadline a wedged peer hangs this goroutine forever
 			// instead of surfacing the DeadlineExceeded the decision below relies on.
 			//
@@ -2249,14 +2269,16 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			if witness == witnessPeerServing || witness == witnessPeerRefused && !forceDemote {
 				s.logger.Warn("PROMOTE_ASYNC: Aborting promotion - the incumbent is up, and the Witness cannot rule it out as serving",
 					"unconfirmed_node", id, "target", targetNodeID, "witness", witness)
-				s.restoreMemberStates(originalStates)
-				_ = s.broadcastObservedNextEpoch(originalStates)
 				return
 			}
 
 			mpCtx, mpCancel := context.WithTimeout(context.Background(), s.demotionTimeout())
-			released, provablyDown, err := s.confirmPeerReleasedIPs(mpCtx, id, targetNodeID)
+			released, provablyDown, err := s.confirmPeerReleasedIPs(mpCtx, id, targetNodeID, first > 1 && i < first)
 			mpCancel()
+			if errors.Is(err, errNotAskedYet) {
+				unconfirmedIncumbents = append(unconfirmedIncumbents, id)
+				continue
+			}
 			if released {
 				s.logger.Info("PROMOTE_ASYNC: Confirmed unreachable node released its floating IPs", "node_id", id)
 				releasedOnRequest = true
@@ -2281,31 +2303,17 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 				if !forceDemote {
 					s.logger.Warn("PROMOTE_ASYNC: Aborting promotion - the incumbent is reachable and reports itself Active",
 						"incumbent", id, "target", targetNodeID)
-					s.restoreMemberStates(originalStates)
 					if mm := s.memberList.GetMemberByID(id); mm != nil {
 						mm.SetStatus(membership.StatusActive)
 					}
 					return
 				}
-				s.logger.Warn("PROMOTE_ASYNC: Forced promotion over a reachable Active; demoting it", "incumbent", id)
-				dCtx, dCancel := context.WithTimeout(context.Background(), s.demotionTimeout())
-				dResp, dErr := s.MakePassive(dCtx, &rpc.MakePassiveRequest{NodeId: id, HandoffTo: targetNodeID})
-				dCancel()
-				if dErr == nil && dResp != nil && dResp.Success {
-					releasedOnRequest = true
-					continue
-				}
-				if dErr == nil {
-					dErr = fmt.Errorf("demotion not confirmed: %v", dResp)
-				}
-				err = dErr
-				provablyDown = false
+				incumbents = append(incumbents, id)
+				continue
 			}
 
 			// A forced promotion goes on. The operator has asked for this node whatever is in the
-			// way, the machine answering is not a member anyone can demote, and an incumbent may
-			// already have been demoted above: stopping here would leave the group with no Active
-			// at all, and say so only in this log.
+			// way, and the machine answering is not a member anyone can demote.
 			//
 			// Otherwise stop, and silently, unlike the abort below. Whoever answers for the address
 			// may be this cluster's own new Active: the probe takes about a second and elections
@@ -2343,8 +2351,6 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 					"witness", witness,
 					"reachable_nodes", reachableCount,
 					"error", err)
-				s.restoreMemberStates(originalStates)
-				_ = s.broadcastObservedNextEpoch(originalStates)
 				return
 			}
 
@@ -2357,6 +2363,27 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			if mm := s.memberList.GetMemberByID(id); mm != nil {
 				mm.MarkUnreachable()
 			}
+		}
+
+		for _, id := range incumbents {
+			s.logger.Warn("PROMOTE_ASYNC: Forced promotion over a reachable Active; demoting it", "incumbent", id)
+			dCtx, dCancel := context.WithTimeout(context.Background(), s.demotionTimeout())
+			resp, err := s.MakePassive(dCtx, &rpc.MakePassiveRequest{NodeId: id, HandoffTo: targetNodeID})
+			dCancel()
+			if err == nil && (resp == nil || !resp.Success) {
+				err = fmt.Errorf("demotion not confirmed: %v", resp)
+			}
+			if err != nil {
+				s.logger.Error("PROMOTE_ASYNC: Aborting promotion - the Active did not release its floating IPs",
+					"incumbent", id, "target", targetNodeID, "error", err)
+				if prevActiveID != "" { // another one released before it
+					s.giveBack(prevActiveID, targetNodeID, originalStates)
+				}
+				return
+			}
+			// From here on this is a handoff like any other: if it fails, the group goes back.
+			releasedOnRequest = true
+			prevActiveID, originalStates[id] = id, membership.StatusActive
 		}
 
 		// Confirming takes seconds, and this promotion was decided on there being no Active. If
@@ -6461,6 +6488,11 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 					}
 				}
 			}
+
+			// This node may have promised not to elect until it sees another member Active, and
+			// that is only noticed by asking. The new Active can be gone again by the next
+			// election: the promise then kept the group on nobody for its whole length.
+			_ = s.handoffInProgress()
 
 			// Check if LOCAL node transitioned to Active - if so, bring up VIPs
 			// This handles the case where a node learns it's Active from ConfigSync (e.g., after restart during election)

@@ -32,6 +32,8 @@ type handoffGuard struct {
 	// orchestrating is set on the node running the handoff, which clears the
 	// guard itself when it finishes. The demoted node cannot know how the
 	// handoff ended, so it clears its guard once it sees another member Active.
+	// Only asking (handoffInProgress) notices that, so it is asked whenever a role
+	// is recorded: a new Active that is lost at once must not leave the guard behind.
 	// Not itself: it is still Active while it records the guard, and if an
 	// aborted handoff reinstates it, its own Active reply already stops votes.
 	orchestrating bool
