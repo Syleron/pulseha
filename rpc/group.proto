@@ -1,0 +1,108 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+// Group Management
+message CreateGroupRequest {
+    string name = 1;
+}
+
+message CreateGroupResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message AddIPToGroupRequest {
+    string group_name = 1;
+    string ip = 2;
+    // Refuse the address if another host on the group's segment already answers
+    // for it, instead of bringing it up and announcing it over that host.
+    //
+    // Off unless asked for. The check is an ARP probe, or a neighbour solicitation
+    // for IPv6, and it is only as good as the segment's answers: a network that
+    // answers for every address (a cloud provider's virtual network, a router
+    // running proxy ARP) would have every address refused. The caller knows
+    // what it is deployed on; the daemon does not.
+    bool verify_unused = 3;
+}
+
+message AddIPToGroupResponse {
+    bool success = 1;
+    string message = 2;
+    repeated string warnings = 3;
+}
+
+message RemoveIPFromGroupRequest {
+    string group_name = 1;
+    string ip = 2;
+}
+
+message RemoveIPFromGroupResponse {
+    bool success = 1;
+    string message = 2;
+    repeated string warnings = 3;
+}
+
+message AssignGroupRequest {
+    string group_name = 1;
+    string node_id = 2;   // canonical target identifier (UUID)
+    string interface = 3;
+}
+
+message AssignGroupResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message ListGroupsRequest {
+    bool json_output = 1;
+}
+
+message GroupInfo {
+    string name = 1;
+    repeated string ips = 2;
+    repeated GroupAssignment assignments = 3;
+}
+
+message GroupAssignment {
+    string interface = 1;
+    string node_id = 2;
+}
+
+message ListGroupsResponse {
+    bool success = 1;
+    string message = 2;
+    repeated GroupInfo groups = 3;
+    string json_data = 4;  // For raw JSON output
+}
+
+// Group Unassignment
+message UnassignGroupRequest {
+    string group_name = 1;
+    string interface = 2;
+    string node_id = 3;
+}
+
+message UnassignGroupResponse {
+    bool success = 1;
+    string message = 2;
+    // Warnings carries what the release of the group's addresses could not
+    // confirm. Unassigning succeeds regardless -- the group stays configured, so
+    // its addresses stay accounted for -- but the operator should know whether
+    // convergence was this call's or is now the enforce pass's.
+    repeated string warnings = 3;
+}
+
+// Group Deletion
+message DeleteGroupRequest {
+    string group_name = 1;
+    bool force = 2;  // Force deletion even if assigned to nodes
+}
+
+message DeleteGroupResponse {
+    bool success = 1;
+    string message = 2;
+    repeated string warnings = 3;
+}

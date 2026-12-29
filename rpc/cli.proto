@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+import "rpc/address.proto";
+import "rpc/config.proto";
+import "rpc/group.proto";
+import "rpc/membership.proto";
+import "rpc/node.proto";
+import "rpc/status.proto";
+import "rpc/voting.proto";
+
+// CLI Service
+// -----------------------------------------------------------------------------
+// This service is primarily the daemon-local API that `pulsectl` calls on
+// 127.0.0.1. It also contains a small number of RPCs that are invoked by
+// other nodes during membership operations.
+//
+// Organization of methods below:
+// - Membership (remote-target): called by other nodes to join/leave.
+// - Daemon-local admin: used by the local CLI to manage the node/cluster.
+// - Group management: CRUD and assignment for floating IP groups.
+// - Orchestration (local-only): helpers that orchestrate multi-step flows
+//   while keeping pulsectl connectivity local-only.
+// - Quorum info: read-only inspection of voting sessions.
+service CLI {
+    // Membership (remote-target)
+    rpc Join(JoinRequest) returns (JoinResponse) {}
+    rpc Leave(LeaveRequest) returns (LeaveResponse) {}
+
+    // Daemon-local admin
+    rpc Status(StatusRequest) returns (StatusResponse) {}
+    rpc Promote(PromoteRequest) returns (PromoteResponse) {}
+    rpc SetMode(SetModeRequest) returns (SetModeResponse) {}
+    // Config updates
+    rpc UpdateConfig(UpdateConfigRequest) returns (UpdateConfigResponse) {}
+    // Network resync
+    rpc ResyncNetwork(ResyncNetworkRequest) returns (ResyncNetworkResponse) {}
+    // Cluster lifecycle
+    rpc CreateCluster(CreateClusterRequest) returns (CreateClusterResponse) {}
+    // Token management
+    rpc Token(TokenRequest) returns (TokenResponse) {}
+
+    // Group management
+    rpc CreateGroup(CreateGroupRequest) returns (CreateGroupResponse) {}
+    rpc AddIPToGroup(AddIPToGroupRequest) returns (AddIPToGroupResponse) {}
+    rpc RemoveIPFromGroup(RemoveIPFromGroupRequest) returns (RemoveIPFromGroupResponse) {}
+    rpc AssignGroupToNode(AssignGroupRequest) returns (AssignGroupResponse) {}
+    rpc UnassignGroupFromNode(UnassignGroupRequest) returns (UnassignGroupResponse) {}
+    rpc DeleteGroup(DeleteGroupRequest) returns (DeleteGroupResponse) {}
+    rpc ListGroups(ListGroupsRequest) returns (ListGroupsResponse) {}
+
+    // Orchestration (local-only)
+    // Initiate a server-driven join against a target member
+    rpc InitiateJoin(InitiateJoinRequest) returns (InitiateJoinResponse) {}
+
+    // Config read
+    rpc ReadConfig(ReadConfigRequest) returns (ReadConfigResponse) {}
+
+    // Maintenance mode
+    rpc SetMaintenance(SetMaintenanceRequest) returns (SetMaintenanceResponse) {}
+
+    // Node capacity (max floating IPs a node may host)
+    rpc SetCapacity(SetCapacityRequest) returns (SetCapacityResponse) {}
+
+    // One node in detail: what the cluster knows of it, and its own report
+    rpc DescribeNode(DescribeNodeRequest) returns (DescribeNodeResponse) {}
+
+    // Quorum info (read-only)
+    rpc GetVotingSessions(GetVotingSessionsRequest) returns (GetVotingSessionsResponse) {}
+    rpc GetVotingSessionDetails(GetVotingSessionDetailsRequest) returns (GetVotingSessionDetailsResponse) {}
+}

@@ -32,10 +32,13 @@ tools:
 	 go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
 cli: get
 	 env GOOS=linux GOARCH=amd64 go build ${LDFLAGS} -v -o ./cmd/pulsectl/bin/pulsectl ./cmd/pulsectl
+# Clears first: code left from a .proto that was since renamed or split declares
+# everything in it a second time.
 protos:
+	 rm -f ./rpc/*.pb.go
 	 protoc --go_out=. --go_opt=paths=source_relative \
 		--go-grpc_out=. --go-grpc_opt=paths=source_relative \
-		./rpc/server.proto
+		./rpc/*.proto
 # Per package. 300s for ./internal: internal/server alone runs ~105s under -race on
 # a dev machine, much of it real waits (dials that time out, several servers in one
 # test), and a CI runner is slower than that. The limit is there to end a hang, and
