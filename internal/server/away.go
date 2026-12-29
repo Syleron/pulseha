@@ -303,6 +303,13 @@ func (s *Server) settleIfAway(now time.Time) {
 		return
 	}
 
+	// Asking takes long enough for the mode to be switched. The other members give up what they
+	// serve then, for the one Active that stays, and that can be this node: if it gives the same
+	// address up here, nobody has it. What is still wrong is for the Coordinator, as above.
+	if s.currentMode() != "active-active" {
+		return
+	}
+
 	// A member that did not answer may be the one that took over. And what could not be
 	// given up yet can be a moment later. Neither is waited for longer than the others
 	// would wait for this node.
@@ -321,6 +328,13 @@ func (s *Server) settleIfAway(now time.Time) {
 	if done || heardFor >= failoverLimit {
 		g.settled(gen)
 	}
+}
+
+func (s *Server) currentMode() string {
+	cfg := s.currentConfig()
+	cfg.Lock()
+	defer cfg.Unlock()
+	return cfg.Pulse.Mode
 }
 
 // giveUp releases the addresses other members serve, by member, and returns the ones that
