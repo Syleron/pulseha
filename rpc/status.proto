@@ -1,0 +1,179 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+import "rpc/group.proto";
+
+// Log Level Enum
+enum LogLevel {
+    DEBUG = 0;
+    INFO = 1;
+    WARNING = 2;
+    ERROR = 3;
+}
+
+// Status Request/Response
+message StatusRequest {}
+
+message StatusResponse {
+    repeated Member members = 1;
+    repeated GroupInfo groups = 2;
+    string mode = 3;
+}
+
+// Member status enum provides explicit values on the wire
+enum MemberStatusEnum {
+    MEMBER_STATUS_UNKNOWN = 0;
+    MEMBER_STATUS_ACTIVE = 1;
+    MEMBER_STATUS_PASSIVE = 2;
+    reserved 3;
+    reserved "MEMBER_STATUS_PARTIAL_ACTIVE";
+    MEMBER_STATUS_MAINTENANCE = 4;
+    // Healthy and eligible for promotion, holding no floating IPs. Derived at
+    // the status boundary from the member's health plus its assignment list —
+    // it is never stored, never sent between nodes, and never used to make a
+    // placement decision. Reporting such a node as ACTIVE said nothing about
+    // whether it was serving anything, which is what PARTIAL_ACTIVE (3, now
+    // reserved) failed to fix by adding a stored value to this same enum.
+    //
+    // Reported in active-active clusters only, because that is the only mode
+    // where every member's assignment list is current — peers self-report their
+    // hosted addresses over ConfigSync there and nowhere else. In active-passive
+    // an empty list is absence of knowledge rather than evidence of holding
+    // nothing, so ACTIVE means "elected" and this value is never sent. A
+    // consumer must still handle it in either mode: the mode is runtime
+    // configuration, not a build-time fact.
+    MEMBER_STATUS_STANDBY = 5;
+    // A member that never serves and is never counted, reachable and answering.
+    // Unlike STANDBY this one is stored and sent between nodes: it is the status
+    // a Witness holds while it is up, so every check that accepts only ACTIVE or
+    // PASSIVE leaves it out without having been told about it. A Witness that
+    // stops answering reads UNKNOWN like any member; the role itself travels as
+    // Member.witness, which is what a consumer reads to tell the two apart
+    // (docs/adr/0008-a-witness-rules-on-overlapping-claims.md).
+    MEMBER_STATUS_WITNESS = 6;
+}
+
+message Member {
+    string hostname = 1;  // Node hostname (display only)
+    MemberStatusEnum status = 2;
+    repeated string active_ips = 3;
+    string last_response = 4;
+    string latency = 5;
+    reserved 6;
+    reserved "partial_active";
+    string ip = 7;
+    string port = 8;
+    string node_id = 9;  // UUID of the node
+    map<string, GroupAssignment> group_assignments = 10;  // Map of interface to group assignments
+    // Whether this member is the cluster's Witness. Its role, not its status: it
+    // stays true while the Witness is down and its status reads UNKNOWN, so a
+    // consumer can keep an absent Witness from reading as a failed node.
+    bool witness = 11;
+    // Where this member is reached on the Witness path; empty when it declares
+    // none and is reached on its bind address instead.
+    string witness_address = 12;
+    // On the Witness only: whether every leg of the Witness path is verified
+    // TLS, so its Reports can be acted on. False is "configured but not
+    // trusted" -- it arbitrates nothing, and a partition leaves both nodes Active.
+    bool witness_trusted = 13;
+}
+
+// Health Check Request/Response
+message HealthCheckRequest {
+    string node_id = 1;      // Primary identifier (UUID)
+    string cluster_token = 2; // Cluster membership token; if set, receiver validates it
+}
+
+message HealthCheckResponse {
+    bool success = 1;
+    string message = 2;
+    string cluster_token = 3; // Receiver echoes its own token so caller can verify
+    string node_id = 4; // Identity of the responding node
+    MemberStatusEnum status = 5; // Its current role, not a role assigned by the caller
+    string handoff_to = 6; // Node an explicit handoff this member is part of is moving the group to; empty when none
+    // The version of the Witness protocol this daemon understands; 0 from a
+    // build that predates it. A Witness may only join a cluster in which every
+    // member reports at least 1, because an older binary would count the
+    // Witness as a third node and switch off the two-node path (ADR-0002).
+    int32 witness_protocol_version = 7;
+}
+
+// Logs Request/Response
+message LogsRequest {
+    int32 lines = 1;
+    LogLevel level = 2;
+    string message = 3;
+    string node_id = 4;
+}
+
+message LogsResponse {
+    repeated string logs = 1;
+}
+
+// Describe Node Request/Response
+message DescribeNodeRequest {
+    string node_id = 1; // optional: target node UUID or hostname; defaults to local node if empty
+}
+
+message DescribeNodeResponse {
+    bool success = 1;
+    string message = 2;
+    // The rest up to certificate_expires is what the asked node knows of the
+    // target, so it is there whether or not the target answers.
+    Member member = 3;
+    string mode = 4;
+    bool maintenance = 5;
+    int32 capacity = 6; // max floating IPs the node may host; 0 = unlimited
+    repeated InterfaceGroups interfaces = 7;
+    // RFC3339; empty when the config holds no certificate for the node. For
+    // information only: a node is trusted by its key, whatever the date
+    // (docs/adr/0007-a-cluster-starts-on-required-and-its-identity-never-renews.md).
+    string certificate_expires = 8;
+    // The target's own report, or why there is none.
+    NodeReport report = 9;
+    string report_error = 10;
+}
+
+// The groups assigned to one interface of a node.
+message InterfaceGroups {
+    string iface = 1;
+    repeated string groups = 2;
+}
+
+message ReportNodeRequest {
+    string initiator_id = 1;
+    string cluster_token = 2;
+}
+
+// What a node says about itself. A value it could not read is left unset rather
+// than sent as zero, which would read as an idle machine.
+message NodeReport {
+    string version = 1;
+    string build = 2;
+    int64 daemon_uptime_seconds = 3;
+    optional uint64 daemon_memory_bytes = 4; // resident
+    optional int64 uptime_seconds = 5;
+    optional double cpu_percent = 6; // of all CPUs together, over a short sample
+    optional int32 cpu_count = 7;
+    LoadAverage load = 8;
+    optional uint64 memory_total_bytes = 9;
+    optional uint64 memory_used_bytes = 10;
+    // Unset when the node could not read its interfaces.
+    HeldAddresses held = 11;
+}
+
+// The floating IPs that are on a node's interfaces, whatever its record of itself
+// says: in active-passive that record can be empty on a node that holds them all,
+// and the other nodes have none (docs/adr/0001-standby-is-active-active-only.md).
+message HeldAddresses {
+    repeated string ips = 1;
+}
+
+message LoadAverage {
+    double one = 1;
+    double five = 2;
+    double fifteen = 3;
+}

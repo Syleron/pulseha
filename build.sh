@@ -74,7 +74,7 @@ fi
 protoc \
     --proto_path="${REPO_ROOT}" \
     --php_out="${PHP_OUT}" \
-    "${REPO_ROOT}/rpc/server.proto"
+    "${REPO_ROOT}"/rpc/*.proto
 
 # Generate PHP gRPC service stubs if the plugin is available
 if [ -n "${GRPC_PHP_PLUGIN}" ]; then
@@ -84,7 +84,7 @@ if [ -n "${GRPC_PHP_PLUGIN}" ]; then
         --php_out="${PHP_OUT}" \
         --grpc_out="${PHP_OUT}" \
         --plugin=protoc-gen-grpc="${GRPC_PHP_PLUGIN}" \
-        "${REPO_ROOT}/rpc/server.proto"
+        "${REPO_ROOT}"/rpc/*.proto
 else
     echo ""
     echo "  WARNING: grpc_php_plugin not found — message classes generated but gRPC"

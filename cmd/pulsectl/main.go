@@ -25,7 +25,14 @@ import (
 	"github.com/syleron/pulseha/packages/utils"
 )
 
+// Set at build time, by the same flags as the daemon's.
+var (
+	Version string
+	Build   string
+)
+
 func main() {
+	utils.SetVersion(Version, Build)
 	if err := rootCmd.Execute(); err != nil {
 		// Printed here, once: cobra's own printing is silenced on the root, which
 		// had every failure printed twice (GitHub #19).

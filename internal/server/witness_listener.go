@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -226,7 +225,7 @@ func validWitnessAddress(addr string) error {
 	if strings.TrimSpace(host) == "" {
 		return fmt.Errorf("witness_address %q has no host", addr)
 	}
-	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+	if checkPort(port) != nil {
 		return fmt.Errorf("witness_address %q has no usable port", addr)
 	}
 	return nil

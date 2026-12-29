@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+// FindAddressHolder Request/Response
+//
+// Whether any other host answers for the addresses the receiver is about to be
+// given, asked from the receiver's own interfaces. A node promoting another one
+// past a machine that was reset, or sharing out a failed node's addresses, cannot find
+// that out itself: it may be on other segments, or carry none of the group.
+message FindAddressHolderRequest {
+    string initiator_id = 1;
+    string cluster_token = 2;
+    // Named by the initiator, because it places them from its own config, which
+    // the receiver's may be behind.
+    repeated InterfaceAddresses addresses = 3;
+}
+
+message InterfaceAddresses {
+    string iface = 1;
+    repeated string ips = 2; // without a mask
+}
+
+message FindAddressHolderResponse {
+    // The address, the interface and the MAC that answered. Empty when none did.
+    string holder = 1;
+    // Addresses the receiver could not ask about, and why. Not the same as free.
+    repeated string unchecked_ips = 2;
+    string reason = 3;
+    // Every address that was answered for. holder describes one of them.
+    repeated string held_ips = 4;
+}
+
+// IP Management Request/Response
+message UpIpRequest {
+    string iface = 1;
+    repeated string ips = 2;
+    // Only the addresses the node has up already, which are announced again. The rest
+    // are left alone. An older build ignores this and brings all of them up.
+    bool only_held = 3;
+}
+
+message UpIpResponse {
+    bool success = 1;
+    string message = 2;
+    uint32 verification_version = 3; // 1: fresh post-operation interface inventory
+    repeated string verified_ips = 4; // present on target iface (up), absent on node (down)
+    repeated string failed_ips = 5; // unresolved or failed; partitions request with verified_ips
+}
+
+message DownIpRequest {
+    string iface = 1;
+    repeated string ips = 2;
+}
+
+message DownIpResponse {
+    bool success = 1;
+    string message = 2;
+    uint32 verification_version = 3; // 1: fresh post-operation interface inventory
+    repeated string verified_ips = 4; // present on target iface (up), absent on node (down)
+    repeated string failed_ips = 5; // unresolved or failed; partitions request with verified_ips
+}
+
+// Resync Network
+message ResyncNetworkRequest {
+    bool create_default_groups = 1; // if true, create default groups for new interfaces
+}
+
+message ResyncNetworkResponse {
+    bool success = 1;
+    string message = 2;
+}

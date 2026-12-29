@@ -171,6 +171,9 @@ type Server struct {
 	// ownRole is when this node was last promoted or demoted. See ownRole.
 	ownRole ownRole
 
+	// startedAt is when this server was made, which the daemon does once as it starts.
+	startedAt time.Time
+
 	pulselock.RWMutex
 	config      *config.Config
 	logger      *log.Logger
@@ -452,6 +455,7 @@ func NewServer(cfg *config.Config, logger *log.Logger, memberList *membership.Me
 	memberList.SetIPMonitor(ipMonitor)
 	// Create server
 	s := &Server{
+		startedAt:     time.Now(),
 		config:        cfg,
 		logger:        logger,
 		memberList:    memberList,
@@ -1223,6 +1227,11 @@ func (s *Server) HandleNodeJoin(ctx context.Context, req *rpc.JoinRequest) (*rpc
 			Message: "join request carried no bind address; the joining node must supply one",
 		}, nil
 	}
+	// The same goes for a port nobody can connect to.
+	if err := checkPort(req.BindPort); err != nil {
+		s.logger.Warn("Refusing join with an unusable bind port", "hostname", req.Hostname, "bind_port", req.BindPort)
+		return &rpc.JoinResponse{Success: false, Message: "join request: bind port " + err.Error()}, nil
+	}
 
 	// Serialize with CreateCluster and InitiateJoin to prevent a TOCTOU race
 	// where the tokenless first-node branch below (or two concurrent tokenless
@@ -1536,6 +1545,47 @@ func deriveMemberStatus(status membership.MemberStatus, assignedIPs int, selfRep
 	}
 }
 
+// describeMemberLocked is what this node knows of member. The caller holds the server lock.
+func (s *Server) describeMemberLocked(member *membership.Member, selfReportsAssignments bool) *rpc.Member {
+	health := member.GetHealthStatus()
+
+	// The stored time, not time.Now(). This reported "now" for any member
+	// that had ever responded, so a node unreachable for days showed a last
+	// response of a moment ago — the one field an operator would use to tell
+	// a blip from a corpse, carrying no information at all.
+	lastResp := ""
+	if !health.LastResponse.IsZero() {
+		lastResp = health.LastResponse.Format(time.RFC3339)
+	}
+
+	ip, port, _ := member.Endpoint()
+	described := &rpc.Member{
+		Hostname:     health.Hostname,
+		Status:       deriveMemberStatus(health.Status, len(health.ActiveIPs), selfReportsAssignments),
+		ActiveIps:    health.ActiveIPs,
+		LastResponse: lastResp,
+		Latency:      health.Latency,
+		Ip:           ip,
+		Port:         port,
+		NodeId:       member.ID,
+	}
+	s.describeWitnessLocked(described)
+	return described
+}
+
+// describeWitnessLocked fills in described's part in arbitration, from the config.
+func (s *Server) describeWitnessLocked(described *rpc.Member) {
+	node := s.config.Nodes[described.NodeId]
+	if node == nil {
+		return
+	}
+	described.Witness = node.IsWitness()
+	described.WitnessAddress = node.WitnessAddress
+	if node.IsWitness() {
+		described.WitnessTrusted = witnessPathTrusted(s.config.Nodes, s.config.Pulse.TLSRequired())
+	}
+}
+
 // GetClusterStatus returns the current status of all nodes
 func (s *Server) GetClusterStatus(ctx context.Context, req *rpc.StatusRequest) (*rpc.StatusResponse, error) {
 	s.RLock()
@@ -1548,36 +1598,7 @@ func (s *Server) GetClusterStatus(ctx context.Context, req *rpc.StatusRequest) (
 	var members []*rpc.Member
 	membersSnapshot := s.memberList.MembersSnapshot()
 	for _, member := range membersSnapshot {
-		health := member.GetHealthStatus()
-		st := deriveMemberStatus(health.Status, len(health.ActiveIPs), selfReportsAssignments)
-
-		// The stored time, not time.Now(). This reported "now" for any member
-		// that had ever responded, so a node unreachable for days showed a last
-		// response of a moment ago — the one field an operator would use to tell
-		// a blip from a corpse, carrying no information at all.
-		lastResp := ""
-		if !health.LastResponse.IsZero() {
-			lastResp = health.LastResponse.Format(time.RFC3339)
-		}
-
-		ip, port, _ := member.Endpoint()
-		members = append(members, &rpc.Member{
-			Hostname:     health.Hostname,
-			Status:       st,
-			ActiveIps:    health.ActiveIPs,
-			LastResponse: lastResp,
-			Latency:      health.Latency,
-			Ip:           ip,
-			Port:         port,
-			NodeId:       member.ID,
-			Witness:      s.config.Nodes[member.ID].IsWitness(),
-		})
-		if node := s.config.Nodes[member.ID]; node != nil {
-			members[len(members)-1].WitnessAddress = node.WitnessAddress
-			if node.IsWitness() {
-				members[len(members)-1].WitnessTrusted = witnessPathTrusted(s.config.Nodes, s.config.Pulse.TLSRequired())
-			}
-		}
+		members = append(members, s.describeMemberLocked(member, selfReportsAssignments))
 	}
 
 	// Build groups information from server config so clients don't need local config
@@ -5210,6 +5231,10 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	// Serialize with InitiateJoin to prevent a TOCTOU race where both pass
 	// ClusterCheck() concurrently (both see 0 nodes) and both activate as
 	// "first node", producing dual-active in active-passive mode.
+	//
+	// A cluster that this node is just leaving is waited for first, as InitiateJoin does.
+	s.reconfigureMu.Lock()
+	s.reconfigureMu.Unlock() //nolint:staticcheck // only waited for
 	s.clusterInitMu.Lock()
 	defer s.clusterInitMu.Unlock()
 
@@ -5227,6 +5252,18 @@ func (s *Server) CreateCluster(ctx context.Context, req *rpc.CreateClusterReques
 	bindPort := req.BindPort
 	if bindPort == "" {
 		bindPort = "8080"
+	}
+	// Before anything is written: the listener is started last, and by then the
+	// cluster exists. 0 asks for any free port, and Reconfigure records which.
+	if bindPort != "0" {
+		if err := checkPort(bindPort); err != nil {
+			s.logger.Warn("CreateCluster rejected: unusable bind port", "bind_port", bindPort)
+			return &rpc.CreateClusterResponse{Success: false, Message: "bind port " + err.Error()}, nil
+		}
+	}
+	if err := s.preflightBind(utils.SanitizeIPv6(req.BindIp), bindPort); err != nil {
+		s.logger.Warn("CreateCluster rejected: cannot listen there", "bind_ip", req.BindIp, "bind_port", bindPort, "error", err)
+		return &rpc.CreateClusterResponse{Success: false, Message: "bind preflight failed: " + err.Error()}, nil
 	}
 
 	// Get hostname for certificates
@@ -7752,6 +7789,12 @@ func (s *Server) InitiateJoin(ctx context.Context, req *rpc.InitiateJoinRequest)
 	if req == nil || req.TargetHost == "" {
 		return &rpc.InitiateJoinResponse{Success: false, Message: "target_host is required"}, nil
 	}
+	// preflightBind does not refuse 0, which would be recorded as it is.
+	if req.BindPort != "" {
+		if err := checkPort(req.BindPort); err != nil {
+			return &rpc.InitiateJoinResponse{Success: false, Message: "bind port " + err.Error()}, nil
+		}
+	}
 
 	// Serialize with CreateCluster to prevent a TOCTOU race where both pass
 	// ClusterCheck() concurrently (both see 0 nodes) and both activate as
@@ -8026,6 +8069,14 @@ func configMembers(payload []byte) []string {
 		return nil
 	}
 	return slices.Collect(maps.Keys(cfg.Nodes))
+}
+
+// checkPort says whether peers can connect to port: a number from 1 to 65535.
+func checkPort(port string) error {
+	if !utils.IsPort(port) {
+		return fmt.Errorf("%q is not a number from 1 to 65535", port)
+	}
+	return nil
 }
 
 // preflightBind verifies that we can bind a TCP listener on the given ip:port

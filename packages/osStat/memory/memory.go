@@ -50,6 +50,33 @@ func Get() (*Stats, error) {
 	return collectMemoryStats(file)
 }
 
+// OfThisProcess returns how much memory this process has resident, in bytes.
+func OfThisProcess() (uint64, error) {
+	file, err := os.Open("/proc/self/status")
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	return residentMemory(file)
+}
+
+func residentMemory(status io.Reader) (uint64, error) {
+	scanner := bufio.NewScanner(status)
+	for scanner.Scan() {
+		if value, ok := strings.CutPrefix(scanner.Text(), "VmRSS:"); ok {
+			kb, err := strconv.ParseUint(strings.TrimSpace(strings.TrimSuffix(value, "kB")), 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("unexpected VmRSS in /proc/self/status: %w", err)
+			}
+			return kb * 1024, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 0, fmt.Errorf("scan error for /proc/self/status: %w", err)
+	}
+	return 0, fmt.Errorf("no VmRSS in /proc/self/status")
+}
+
 func collectMemoryStats(out io.Reader) (*Stats, error) {
 	scanner := bufio.NewScanner(out)
 	var memory Stats
