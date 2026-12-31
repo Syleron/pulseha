@@ -1,6 +1,6 @@
 module github.com/syleron/pulseha
 
-go 1.22
+go 1.25.0
 
 require (
 	github.com/google/uuid v1.3.0
@@ -32,6 +32,6 @@ require (
 	github.com/valyala/fasttemplate v1.0.1 // indirect
 	github.com/vishvananda/netns v0.0.0-20191106174202-0a2b9b5464df // indirect
 	golang.org/x/net v0.24.0 // indirect
-	golang.org/x/text v0.14.0 // indirect
+	golang.org/x/text v0.39.0 // indirect
 	google.golang.org/genproto v0.0.0-20230410155749-daa745c078e1 // indirect
 )
