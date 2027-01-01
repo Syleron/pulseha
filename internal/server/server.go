@@ -2515,7 +2515,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			if demotionFailed {
 				source = ""
 			} // explicit force policy, not a verified release
-			if err := s.OrchestrateIPFailover(source, targetNodeID, allIPs); err != nil {
+			if err := s.transferForPromotion(source, targetNodeID, allIPs); err != nil {
 				s.logger.Error("PROMOTE_ASYNC: Address acquisition incomplete; no completed-transfer broadcast", "error", err)
 				return
 			} else {

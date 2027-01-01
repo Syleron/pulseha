@@ -754,12 +754,31 @@ func (m *Member) BringDownIPs(ips []string) error {
 	status := m.Status
 	m.mu.Unlock()
 
-	ifaceToIPs, err := m.groupIPsByInterface(ips)
-	if err != nil {
-		return err
-	}
-
 	if isLocal {
+		ifaceToIPs, unassigned, err := m.splitByInterface(ips)
+		if err != nil {
+			return err
+		}
+		// A demotion names every address of every group. One whose group has no interface here is
+		// normally not up, and must not keep the others up: the node could then not be demoted at
+		// all (END-3918). If it is up, because its assignment has just gone, it is taken off the
+		// interface it is on.
+		if len(unassigned) > 0 {
+			inventory, err := network.BuildIPInventory()
+			if err != nil {
+				return fmt.Errorf("failed to check IP existence: %w", err)
+			}
+			for _, ip := range unassigned {
+				held, iface, err := inventory.Exists(ip)
+				if err != nil {
+					return fmt.Errorf("failed to check IP existence: %w", err)
+				}
+				if held {
+					ifaceToIPs[iface] = append(ifaceToIPs[iface], ip)
+				}
+			}
+		}
+
 		for iface, ipList := range ifaceToIPs {
 			// Update the IP monitor if available
 			if m.memberList != nil && m.memberList.ipMonitor != nil {
@@ -779,6 +798,11 @@ func (m *Member) BringDownIPs(ips []string) error {
 			}
 		}
 		return nil
+	}
+
+	ifaceToIPs, err := m.groupIPsByInterface(ips)
+	if err != nil {
+		return err
 	}
 
 	// Remote: send one RPC per interface
@@ -806,8 +830,23 @@ func sameAddress(a, b string) bool {
 	return errA == nil && errB == nil && p == q
 }
 
-// groupIPsByInterface maps each IP to the correct interface based on group assignments
+// groupIPsByInterface maps each IP to the correct interface based on group assignments. It
+// fails if one of them has no interface on this node.
 func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) {
+	ifaceToIPs, unassigned, err := m.splitByInterface(ips)
+	if err != nil {
+		return nil, err
+	}
+	if len(unassigned) > 0 {
+		return nil, fmt.Errorf("the group of %s is not assigned to any interface on node %s", unassigned[0], m.Hostname)
+	}
+	return ifaceToIPs, nil
+}
+
+// splitByInterface maps each IP to its interface on this node, and returns those whose group
+// has none here separately.
+func (m *Member) splitByInterface(ips []string) (map[string][]string, []string, error) {
+	var unassigned []string
 	ifaceToIPs := make(map[string][]string)
 
 	cfg := m.config.Load()
@@ -818,7 +857,7 @@ func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) 
 		nodeCfg = n
 	}
 	if nodeCfg == nil {
-		return nil, fmt.Errorf("node configuration not found for %s", m.ID)
+		return nil, nil, fmt.Errorf("node configuration not found for %s", m.ID)
 	}
 
 	// Build map group->iface for this node
@@ -846,15 +885,16 @@ func (m *Member) groupIPsByInterface(ips []string) (map[string][]string, error) 
 			}
 		}
 		if !matched {
-			return nil, fmt.Errorf("no group found for IP %s", ip)
+			return nil, nil, fmt.Errorf("no group found for IP %s", ip)
 		}
 		iface, ok := groupToIface[groupName]
 		if !ok || iface == "" {
-			return nil, fmt.Errorf("group %s not assigned to any interface on node %s", groupName, m.Hostname)
+			unassigned = append(unassigned, ip)
+			continue
 		}
 		ifaceToIPs[iface] = append(ifaceToIPs[iface], ip)
 	}
-	return ifaceToIPs, nil
+	return ifaceToIPs, unassigned, nil
 }
 
 // IsLocal checks if this member is the local node
