@@ -1,6 +1,7 @@
 # The newer change to an assignment wins, whichever config it is in
 
-**Status: accepted, built, verified on real daemons with a Docker rig (2027-01-01).**
+**Status: accepted, built, verified on real daemons with a Docker rig and on two lab nodes
+(2027-01-01).**
 
 A node takes over another's config whole, and the higher version wins (`configStamp`). Two nodes that
 change the config at the same moment give their changes the same version, so one of them wins

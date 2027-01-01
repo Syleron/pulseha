@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -238,5 +239,59 @@ func TestDestinationRefusalOrLegacyReplyCannotCompleteTransfer(t *testing.T) {
 				t.Fatal("credited unverified acquisition")
 			}
 		})
+	}
+}
+
+// END-3918: one address the new Active has no interface for kept the whole group down until
+// the enforce pass came round, half a minute later.
+func TestAPromotionMovesWhatTheNewActiveCanHost(t *testing.T) {
+	const first, second, lone = "10.0.0.1/32", "10.0.0.2/32", "10.0.9.1/32"
+	groups := func(names ...string) map[string][]string { return map[string][]string{"eth0": names} }
+	for _, tc := range []struct {
+		name           string
+		source, target map[string][]string
+		sourceNode     string
+		events         []string
+		held           []string
+	}{
+		{"the new Active cannot host one", groups("group", "lone"), groups("group"), "b",
+			[]string{"source:down", "dest:up"}, []string{first, second}},
+		{"the same with nobody to take it from", groups("group", "lone"), groups("group"), "",
+			[]string{"dest:up"}, []string{first, second}},
+		{"the old Active could not host one", groups("group"), groups("group", "lone"), "b",
+			[]string{"source:down", "dest:up", "dest:up"}, []string{first, second, lone}},
+		{"it has two interfaces for one", groups("group", "lone"),
+			map[string][]string{"eth0": {"group", "lone"}, "eth1": {"lone"}}, "b",
+			[]string{"source:down", "dest:up"}, []string{first, second}},
+		{"it cannot host any", groups("group", "lone"), nil, "b", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, events := newTransferTest(t, "", "")
+			s.config.Groups["lone"] = []string{lone}
+			s.config.Nodes["b"].IPGroups, s.config.Nodes["c"].IPGroups = tc.source, tc.target
+			if err := s.transferForPromotion(tc.sourceNode, "c", []string{first, lone, second}); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(*events, tc.events) {
+				t.Errorf("did %v, want %v", *events, tc.events)
+			}
+			if got := s.memberList.GetMemberByID("c").GetActiveIPs(); !slices.Equal(got, tc.held) {
+				t.Errorf("the new Active is recorded with %v, want %v", got, tc.held)
+			}
+		})
+	}
+}
+
+// What is left out is the only thing that is forgiven.
+func TestAPromotionStillReportsAFailedTransfer(t *testing.T) {
+	for _, tc := range []struct{ source, dest string }{{"refuse", ""}, {"", "refuse"}} {
+		s, _, _, _ := newTransferTest(t, tc.source, tc.dest)
+		if err := s.transferForPromotion("b", "c", s.config.Groups["group"]); err == nil {
+			t.Errorf("source %q, destination %q: reported success", tc.source, tc.dest)
+		}
+	}
+	s, _, _, events := newTransferTest(t, "", "")
+	if err := s.transferForPromotion("b", "nobody", s.config.Groups["group"]); err == nil || len(*events) > 0 {
+		t.Errorf("a node that is not in the config: %v, did %v", err, *events)
 	}
 }

@@ -3,6 +3,7 @@ package membership
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -1109,6 +1110,67 @@ func placeMissingFloatingIPs(iface string, missing []string,
 
 	skipped, announceErr = announce(iface, missing)
 	return attempts, skipped, announceErr
+}
+
+// recordHeldIPs adds to the local member's claim those of ips that are up on iface. heldOn
+// picks them out.
+//
+// An address that the enforce pass brings up, or finds up, is this node's as much as one that
+// was asked for over the RPC, which records it there. It was not recorded here, and a node
+// whose whole group came up this way reported that it held nothing (END-3918).
+//
+// In active-passive only. In active-active the claim says what this node was given and comes
+// before the address (ADR-0004): adding to it what happens to be up would take it back from
+// the node it has just been moved to.
+func (m *IPMonitor) recordHeldIPs(localID, iface string, ips []string, heldOn func(iface string, ips []string) []string) {
+	cfg := m.members.Config()
+	member := m.members.GetMemberByID(localID)
+	if cfg == nil || cfg.Pulse.Mode == "active-active" || member == nil {
+		return
+	}
+	unrecorded := addressesNotClaimed(member.GetActiveIPs(), ips)
+	if len(unrecorded) == 0 {
+		return // as on nearly every pass, so that it costs no look at the interfaces
+	}
+	unrecorded = heldOn(iface, unrecorded)
+
+	var added []string
+	member.UpdateClaim(func(c Claim) (Claim, bool) {
+		if c.Status != StatusActive {
+			return c, false
+		}
+		added = addressesNotClaimed(c.ActiveIPs, unrecorded)
+		return c.WithAddresses(added...), len(added) > 0
+	})
+	// One that this node was told to release comes off again. It may have gone down since the look
+	// at the interface, and its release then found nothing to take off the claim. It is marked
+	// before it goes down, so looking for the mark last finds it.
+	added, released := m.restorableIPs(iface, added)
+	member.RemoveActiveIPs(released)
+	if len(added) > 0 {
+		m.logger.Info("ENFORCE: recorded floating IPs this node holds", "iface", iface, "ips", added)
+	}
+}
+
+// addressesNotClaimed returns the entries of ips that claimed lacks, however it spells them.
+func addressesNotClaimed(claimed, ips []string) []string {
+	spelling := func(ip string) string {
+		if p, err := netip.ParsePrefix(ip); err == nil {
+			return p.String()
+		}
+		return ip
+	}
+	has := make(map[string]bool, len(claimed))
+	for _, ip := range claimed {
+		has[spelling(ip)] = true
+	}
+	var missing []string
+	for _, ip := range ips {
+		if !has[spelling(ip)] {
+			missing = append(missing, ip)
+		}
+	}
+	return missing
 }
 
 // initializeExpectedIPs initializes the expected IPs from the current member

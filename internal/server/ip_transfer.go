@@ -254,11 +254,63 @@ func planIPTransfer(cfg *config.Config, nodeID string, ips []string) (map[string
 			}
 		}
 		if len(matches) != 1 {
-			return nil, fmt.Errorf("address %s maps to %d interfaces on node %s", ip, len(matches), nodeID)
+			return nil, &unplannableError{ip: ip, interfaces: len(matches), nodeID: nodeID}
 		}
 		for iface := range matches {
 			plan[iface] = append(plan[iface], ip)
 		}
 	}
 	return plan, nil
+}
+
+// unplannableError is the refusal of an address that has no one interface on a node.
+type unplannableError struct {
+	ip         string
+	interfaces int
+	nodeID     string
+}
+
+func (e *unplannableError) Error() string {
+	return fmt.Sprintf("address %s maps to %d interfaces on node %s", e.ip, e.interfaces, e.nodeID)
+}
+
+// transferForPromotion moves the floating IPs to a node that has just become Active. source is
+// the node that was Active, or empty.
+//
+// One that the new Active has no single interface for is left out and logged, and the others are moved.
+// OrchestrateIPFailover refuses the whole list for it, and the group then came up only with the
+// enforce pass, half a minute later (END-3918).
+//
+// One that only the source has no single interface for is acquired without asking the source to release
+// it. That node has been demoted by now, which took down every floating IP of every group.
+func (s *Server) transferForPromotion(source, target string, ips []string) error {
+	cfg := s.currentConfig()
+	requested, err := canonicalTransferIPs(ips)
+	if err != nil {
+		return err
+	}
+	var fromSource, onlyTarget, left, reasons []string
+	for _, ip := range requested {
+		var unplannable *unplannableError
+		if _, err := planIPTransfer(cfg, target, []string{ip}); errors.As(err, &unplannable) {
+			left, reasons = append(left, ip), append(reasons, err.Error())
+			continue
+		} else if err != nil {
+			return fmt.Errorf("destination preflight: %w", err)
+		}
+		if source != "" && source != target {
+			if _, err := planIPTransfer(cfg, source, []string{ip}); errors.As(err, &unplannable) {
+				onlyTarget = append(onlyTarget, ip)
+				continue
+			}
+		}
+		fromSource = append(fromSource, ip)
+	}
+	if len(left) > 0 {
+		s.logger.Warn("PROMOTE_ASYNC: the new Active cannot host some floating IPs; moving the others",
+			"node_id", target, "ips", left, "reasons", reasons)
+	}
+	return errors.Join(
+		s.OrchestrateIPFailover(source, target, fromSource),
+		s.OrchestrateIPFailover("", target, onlyTarget))
 }
