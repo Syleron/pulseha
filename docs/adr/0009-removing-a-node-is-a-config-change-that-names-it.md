@@ -52,8 +52,9 @@ A node that leaves by itself starts at 3: it drops its addresses as soon as a pe
 
 ## Details that are easy to undo
 
-- **Step 3 is there because the removal has a version.** Every other command has the same risk: made
-  on a config that lacks what another node changed a moment ago, its version replaces that change.
+- **Step 3 is there because the removal has a version.** Other commands have the same risk, except
+  for group assignments (ADR-0012): made on a config that lacks what another node changed a moment ago,
+  its version replaces that change.
   Before this rule a removal had no version and could not do that. The node that is put into
   maintenance for a removal does not publish that by itself (`leaving` in the request), for the same
   reason, and does so after all if the removal is then refused.
@@ -100,7 +101,7 @@ A node that leaves by itself starts at 3: it drops its addresses as soon as a pe
 - **Two nodes that are told to remove each other at the same moment both leave.** A third node can go
   on listing one of them as down, until it is removed there.
 - **A change made on another node in the few milliseconds between steps 3 and 4 can still be lost.**
-  Any two commands on two nodes at once have that risk.
+  Any two commands on two nodes at once have that risk, except for group assignments (ADR-0012).
 - **`cluster leave` works on a node that no other node accepts any more.** It leaves without them, and
   logs that they may still list it.
 - **Mixed versions.** The build of the node that is given the command decides. A new one also sends

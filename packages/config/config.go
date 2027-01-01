@@ -81,6 +81,12 @@ type Config struct {
 	//
 	// Not part of the fingerprint: a build without the field drops it from what it sends.
 	Removed []RemovedNode `json:"removed_nodes,omitempty"`
+	// AssignmentChanges says when each group assignment was last changed, so that a node
+	// taking over another's config can tell which of the two knows more about it. Nil in a
+	// config that no build with the field has published.
+	//
+	// Not part of the fingerprint, for the same reason.
+	AssignmentChanges *AssignmentChanges `json:"assignment_changes,omitempty"`
 	// Stamp is the cluster config version this content was written at: the
 	// server's Lamport clock over the config, persisted beside the content it
 	// describes so a restarted daemon resumes the clock instead of restarting it
@@ -122,6 +128,27 @@ type RemovedNode struct {
 	// has the higher version. Without it, a config that lists a node because it joined
 	// again looks the same as one whose sender has not heard of the removal.
 	Change int `json:"change"`
+}
+
+// AssignmentChanges lists the latest change to each group assignment, oldest first.
+type AssignmentChanges struct {
+	// Since is the config version from which on every change is listed. An assignment that is
+	// not listed is as the config has it, at least as of this version.
+	Since   int64              `json:"since"`
+	Changes []AssignmentChange `json:"changes"`
+}
+
+// AssignmentChange is the last change to one group on one interface of one node.
+type AssignmentChange struct {
+	Node      string `json:"node"`
+	Interface string `json:"interface"`
+	Group     string `json:"group"`
+	// Assigned is what the change made of it: true after an assign, false after an unassign.
+	Assigned bool `json:"assigned"`
+	// Version is that of the config the change was published in, and Origin the node it was
+	// made on. The higher one is the newer change, whichever config it is in.
+	Version int64  `json:"version"`
+	Origin  string `json:"origin"`
 }
 
 // Stamp is the persisted form of the server's config clock: the version, and
@@ -628,6 +655,13 @@ func (c *Config) Clone() *Config {
 		Plugins: make(map[string]interface{}, len(c.Plugins)),
 		Removed: slices.Clone(c.Removed),
 		Stamp:   c.Stamp,
+	}
+
+	if c.AssignmentChanges != nil {
+		clone.AssignmentChanges = &AssignmentChanges{
+			Since:   c.AssignmentChanges.Since,
+			Changes: slices.Clone(c.AssignmentChanges.Changes),
+		}
 	}
 
 	for name, ips := range c.Groups {
