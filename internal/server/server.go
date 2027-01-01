@@ -3652,6 +3652,7 @@ func (s *Server) CreateGroup(ctx context.Context, req *rpc.CreateGroupRequest) (
 	// is written while it is read ends the daemon.
 	s.config.Lock()
 	s.config.Groups[req.Name] = make([]string, 0)
+	s.recordHere(aGroup(req.Name))
 	s.config.Unlock()
 
 	// Save config
@@ -3812,7 +3813,9 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 	// puts the address on an interface, so committing first is what makes the
 	// returned status describe the committed state.
 	s.config.Lock()
+	changesBefore := s.config.RecentChanges
 	s.config.Groups[req.GroupName] = append(s.config.Groups[req.GroupName], ipToUse)
+	s.recordHere(anAddress(ipToUse))
 	s.config.Unlock()
 	if err := s.config.Save(); err != nil {
 		// Roll the append back so the in-memory config still matches the disk
@@ -3820,6 +3823,7 @@ func (s *Server) AddIPToGroup(ctx context.Context, req *rpc.AddIPToGroupRequest)
 		group := s.config.Groups[req.GroupName]
 		s.config.Lock()
 		s.config.Groups[req.GroupName] = group[:len(group)-1]
+		s.config.RecentChanges = changesBefore
 		s.config.Unlock()
 		s.logger.Error("Failed to save config", "error", err)
 		return &rpc.AddIPToGroupResponse{
@@ -4398,6 +4402,7 @@ func (s *Server) commitIPRemoval(groupName, exactIP string) error {
 
 	s.config.Lock()
 	s.config.Groups[groupName] = updated
+	s.recordHere(anAddress(exactIP))
 	s.config.Unlock()
 	if err := s.config.Save(); err != nil {
 		return err
@@ -4466,8 +4471,7 @@ func (s *Server) AssignGroupToNode(ctx context.Context, req *rpc.AssignGroupRequ
 	// Add group to interface
 	s.config.Lock()
 	node.IPGroups[req.Interface] = append(node.IPGroups[req.Interface], req.GroupName)
-	recordAssignment(s.config, groupAssignment{req.NodeId, req.Interface, req.GroupName},
-		s.loadConfigStamp().version, s.config.Pulse.LocalNode)
+	s.recordHere(anAssignment(req.NodeId, req.Interface, req.GroupName))
 	s.config.Unlock()
 
 	// Save config
@@ -4658,8 +4662,7 @@ func (s *Server) commitGroupUnassign(req *rpc.UnassignGroupRequest) (*rpc.Unassi
 	if len(node.IPGroups[req.Interface]) == 0 {
 		delete(node.IPGroups, req.Interface)
 	}
-	recordAssignment(s.config, groupAssignment{req.NodeId, req.Interface, req.GroupName},
-		s.loadConfigStamp().version, s.config.Pulse.LocalNode)
+	s.recordHere(anAssignment(req.NodeId, req.Interface, req.GroupName))
 	s.config.Unlock()
 
 	// Save config
@@ -4887,8 +4890,9 @@ func (s *Server) beginGroupDeletion(req *rpc.DeleteGroupRequest) (*rpc.DeleteGro
 	targets := s.planGroupRelease(req.GroupName)
 
 	var warnings []string
+	var unassigned []subject
 	s.config.Lock()
-	for _, node := range s.config.Nodes {
+	for nodeID, node := range s.config.Nodes {
 		for iface := range node.IPGroups {
 			groups := node.IPGroups[iface]
 			for i := len(groups) - 1; i >= 0; i-- {
@@ -4896,6 +4900,7 @@ func (s *Server) beginGroupDeletion(req *rpc.DeleteGroupRequest) (*rpc.DeleteGro
 					// Remove group from slice
 					node.IPGroups[iface] = append(groups[:i], groups[i+1:]...)
 					warnings = append(warnings, fmt.Sprintf("removed assignment from %s:%s", node.Hostname, iface))
+					unassigned = append(unassigned, anAssignment(nodeID, iface, req.GroupName))
 				}
 			}
 			// If interface has no more groups, remove the entry
@@ -4904,6 +4909,7 @@ func (s *Server) beginGroupDeletion(req *rpc.DeleteGroupRequest) (*rpc.DeleteGro
 			}
 		}
 	}
+	s.recordHere(unassigned...)
 	s.config.Unlock()
 
 	if err := s.config.Save(); err != nil {
@@ -4925,8 +4931,15 @@ func (s *Server) commitGroupDeletion(groupName string) error {
 	s.Lock()
 	defer s.Unlock()
 
+	// Its addresses as well: a config that still has the group, and wins because the group was
+	// created again at the same moment, would otherwise bring the old ones back with it.
+	gone := []subject{aGroup(groupName)}
+	for _, ip := range s.config.Groups[groupName] {
+		gone = append(gone, anAddress(ip))
+	}
 	s.config.Lock()
 	delete(s.config.Groups, groupName)
+	s.recordHere(gone...)
 	s.config.Unlock()
 	if err := s.config.Save(); err != nil {
 		return err
@@ -6160,13 +6173,13 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			}
 		}
 
-		// What was assigned or unassigned since, or at the same moment, and the sender had not
+		// What was changed in the groups since, or at the same moment, and the sender had not
 		// heard of. An unversioned config is taken as it is, like the rest of it.
 		asOf := incomingStamp.version
 		if incomingStamp.isEmpty() {
 			asOf = s.loadConfigStamp().version + 1
 		}
-		reassertAssignments := keepNewerAssignments(s.config.AssignmentChanges, newConfig, asOf)
+		reassertChanges := keepNewerChanges(s.config.RecentChanges, newConfig, asOf)
 
 		// The stamp this content is about to be held at travels to disk with it
 		// (#123), by the same rule adoptConfigStamp applies below: never lower
@@ -6256,12 +6269,12 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			s.logger.Info("CONFIG_SYNC: publishing who is a member, which the adopted config had not heard of",
 				"sender", senderID, "nodes", reassertMembers, "adopted_version", incomingStamp.version)
 		}
-		if len(reassertAssignments) > 0 {
-			s.logger.Info("CONFIG_SYNC: publishing group assignments, which the adopted config had not heard of",
-				"sender", senderID, "changes", describeAssignments(reassertAssignments), "adopted_version", incomingStamp.version)
+		if len(reassertChanges) > 0 {
+			s.logger.Info("CONFIG_SYNC: publishing changes to groups, which the adopted config had not heard of",
+				"sender", senderID, "changes", describeChanges(reassertChanges), "adopted_version", incomingStamp.version)
 		}
 		if reassertOwnID || reassertOwnCert || reassertOwnWitness || reassertOwnMaintenance || len(reassertMembers) > 0 ||
-			len(reassertAssignments) > 0 {
+			len(reassertChanges) > 0 {
 			s.markConfigDirty()
 		}
 
@@ -8828,7 +8841,7 @@ func (s *Server) markConfigDirty() {
 		origin = ""
 	}
 	s.config.Lock()
-	recordOtherAssignments(s.config, s.loadConfigStamp().version, origin)
+	recordOtherChanges(s.config, s.loadConfigStamp().version, origin)
 	s.config.Unlock()
 	stamp := s.nextConfigStamp(origin)
 	// Mirrored to disk so a restart resumes this clock instead of starting at
