@@ -2,8 +2,113 @@ package membership
 
 import (
 	"errors"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
+
+// placeOn is placeMissingFloatingIPs for a single interface.
+func placeOn(iface string, missing []string, bringUp func(iface, ip string) error,
+	announce func(iface string, ips []string) ([]string, error),
+) ([]placeAttempt, []string, error) {
+	var work []interfaceIPs
+	if len(missing) > 0 {
+		work = []interfaceIPs{{iface, missing}}
+	}
+	attempts, announced, _ := placeMissingFloatingIPs(work, func() bool { return true }, bringUp, announce)
+	if len(announced) == 0 {
+		return attempts, nil, nil
+	}
+	return attempts, announced[0].Skipped, announced[0].Err
+}
+
+// On a takeover the second interface's addresses came up only once the first one's had been
+// announced, about four seconds later.
+func TestEveryInterfaceHasItsAddressesBeforeAnyIsAnnounced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var did []string
+		note := func(what string) {
+			mu.Lock()
+			defer mu.Unlock()
+			did = append(did, what)
+		}
+		start := time.Now()
+		_, announced, finished := placeMissingFloatingIPs(
+			[]interfaceIPs{{"gone", []string{"10.0.0.1/24"}}, {"eth1", []string{"10.0.1.1/24"}}, {"eth2", []string{"10.0.2.1/24"}}},
+			func() bool { return true },
+			func(iface, ip string) error {
+				note("up " + iface)
+				if iface == "gone" {
+					return errors.New("no such interface")
+				}
+				return nil
+			},
+			func(iface string, _ []string) ([]string, error) {
+				note("announce " + iface)
+				time.Sleep(4 * time.Second)
+				return []string{iface}, nil
+			})
+		if !finished || len(did) != 6 || !slices.Equal(did[:3], []string{"up gone", "up eth1", "up eth2"}) {
+			t.Errorf("finished %v, did %v; want every address up first", finished, did)
+		}
+		if took := time.Since(start); took != 4*time.Second {
+			t.Errorf("took %s, want the announcements to run at once", took)
+		}
+		for i, iface := range []string{"gone", "eth1", "eth2"} {
+			if announced[i].Iface != iface || !slices.Equal(announced[i].Skipped, []string{iface}) {
+				t.Errorf("result %d is %+v, want the one of %s", i, announced[i], iface)
+			}
+		}
+	})
+}
+
+// GitHub #281: a node that is no longer Active starts nothing more, so that its release can run.
+func TestPlacingStopsOnceTheNodeIsNoLongerActive(t *testing.T) {
+	var up []string
+	attempts, announced, finished := placeMissingFloatingIPs(
+		[]interfaceIPs{{"eth0", []string{"10.0.0.1/24"}}, {"eth1", []string{"10.0.1.1/24"}}},
+		func() bool { return len(up) == 0 },
+		func(iface, _ string) error { up = append(up, iface); return nil },
+		func(iface string, _ []string) ([]string, error) {
+			t.Errorf("announced on %s", iface)
+			return nil, nil
+		})
+	if finished || len(announced) > 0 || len(attempts) != 1 || !slices.Equal(up, []string{"eth0"}) {
+		t.Errorf("finished %v, brought up %v, want it to stop after eth0", finished, up)
+	}
+}
+
+func TestOnEachInterfaceRunsThemAtOnceAndReportsEveryFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var mu sync.Mutex
+		var done []string
+		err := OnEachInterface(map[string][]string{"gone": {"a"}, "eth1": {"b"}, "bad": {"c"}},
+			func(iface string, _ []string) error {
+				if iface == "gone" {
+					return errors.New("no such interface")
+				}
+				time.Sleep(4 * time.Second)
+				mu.Lock()
+				defer mu.Unlock()
+				done = append(done, iface)
+				if iface == "bad" {
+					return errors.New("refused")
+				}
+				return nil
+			})
+		if took := time.Since(start); took != 4*time.Second || len(done) != 2 {
+			t.Errorf("finished %v in %s, want both that could, at once", done, took)
+		}
+		if err == nil || !strings.Contains(err.Error(), "interface gone: no such") || !strings.Contains(err.Error(), "interface bad: refused") {
+			t.Errorf("reported %v, want both failures", err)
+		}
+	})
+}
 
 // Regression for docs/TEST-PLAN.md defect #33, the residual half. The
 // over-announcing half was fixed in 541111c by re-reading each address against
@@ -34,7 +139,7 @@ func TestPlacingMissingAddressesAnnouncesThem(t *testing.T) {
 		return nil, nil
 	}
 
-	attempts, skipped, err := placeMissingFloatingIPs("enX0", missing, bringUp, announce)
+	attempts, skipped, err := placeOn("enX0", missing, bringUp, announce)
 
 	if len(broughtUp) != 3 {
 		t.Errorf("brought up %v, want all three missing addresses", broughtUp)
@@ -99,7 +204,7 @@ func TestAnAddressThatCameUpDespiteAFailedBringUpIsStillAnnounced(t *testing.T) 
 		return nil, nil
 	}
 
-	attempts, _, _ := placeMissingFloatingIPs("enX0", missing, bringUp, announce)
+	attempts, _, _ := placeOn("enX0", missing, bringUp, announce)
 
 	// The address whose bring-up failed must still be offered to the
 	// announcement, which is the only thing that reads kernel state late enough
@@ -135,7 +240,7 @@ func TestPlacingReportsWhatTheAnnouncementSkipped(t *testing.T) {
 		return []string{"10.0.0.2/23"}, nil
 	}
 
-	_, skipped, err := placeMissingFloatingIPs("enX0",
+	_, skipped, err := placeOn("enX0",
 		[]string{"10.0.0.1/23", "10.0.0.2/23"},
 		func(iface, ip string) error { return nil }, announce)
 
@@ -157,7 +262,7 @@ func TestAFailedAnnouncementIsNotAFailedPlacement(t *testing.T) {
 		return nil, wantErr
 	}
 
-	attempts, _, err := placeMissingFloatingIPs("enX0", []string{"10.0.0.1/23"},
+	attempts, _, err := placeOn("enX0", []string{"10.0.0.1/23"},
 		func(iface, ip string) error { return nil }, announce)
 
 	if !errors.Is(err, wantErr) {
@@ -182,7 +287,7 @@ func TestNothingIsAnnouncedWhenThereIsNothingToPlace(t *testing.T) {
 		return nil, nil
 	}
 
-	attempts, skipped, err := placeMissingFloatingIPs("enX0", nil, bringUp, announce)
+	attempts, skipped, err := placeOn("enX0", nil, bringUp, announce)
 
 	if len(attempts) != 0 || len(skipped) != 0 || err != nil {
 		t.Errorf("attempts=%v skipped=%v err=%v, want all empty", attempts, skipped, err)
@@ -204,7 +309,7 @@ func TestAnAddressAnotherWriterPlacedFirstIsStillAnnounced(t *testing.T) {
 		return nil, nil
 	}
 
-	placeMissingFloatingIPs("enX0", []string{"10.0.0.1/23"},
+	placeOn("enX0", []string{"10.0.0.1/23"},
 		func(iface, ip string) error { return alreadyBack }, announce)
 
 	if len(announced) != 1 || announced[0] != "10.0.0.1/23" {

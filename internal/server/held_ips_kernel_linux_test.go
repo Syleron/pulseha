@@ -111,9 +111,12 @@ func TestHeldAddressesAreRecordedKernel(t *testing.T) {
 		}
 		check(t, member)
 	})
-	demote := func(t *testing.T, held ...string) {
+	demoteFrom := func(t *testing.T, groups map[string][]string, held ...string) {
 		t.Helper()
 		s, member := node(t)
+		if groups != nil {
+			s.config.Nodes["a"].IPGroups = groups
+		}
 		member.SetClaim(membership.Claim{Status: membership.StatusActive, ActiveIPs: hosted})
 		for _, ip := range held {
 			if err := network.BringIPup(iface, ip); err != nil {
@@ -133,6 +136,10 @@ func TestHeldAddressesAreRecordedKernel(t *testing.T) {
 			}
 		}
 	}
+	demote := func(t *testing.T, held ...string) { t.Helper(); demoteFrom(t, nil, held...) }
+	missing := map[string][]string{iface: {"group"}, "no-such-if": {"lone"}}
+	t.Run("demoted with an interface missing", func(t *testing.T) { demoteFrom(t, missing, first, second) })
+	t.Run("demoted with an address on another interface than its own", func(t *testing.T) { demoteFrom(t, missing, first, second, lone) })
 	t.Run("demoted with one it cannot host", func(t *testing.T) { demote(t, first, second) })
 	t.Run("demoted holding one it can no longer host", func(t *testing.T) { demote(t, first, second, lone) })
 }

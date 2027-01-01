@@ -21,7 +21,11 @@ address the new Active has no single interface for is left out of the plan and
 logged, and the others are moved. One that only the source has no single
 interface for is acquired without asking the source to release it: that node has
 been demoted by then, which took down every floating IP. For a named source, all release batches must confirm success
-before any destination batch is requested. A destination failure returns an
+before any destination batch is requested. The destination's interfaces are then
+all acquired at once: each announcement takes about four seconds, and one
+interface after another left the last one's addresses down for all of them. One
+that fails, or that the destination does not have, does not hold back the others.
+A destination failure returns an
 error; confirmed portions are retained in ownership bookkeeping and unconfirmed
 portions are not credited as completed transfers. There is no blind rollback
 that reactivates a source while the destination might already hold addresses.

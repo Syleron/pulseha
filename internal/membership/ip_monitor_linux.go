@@ -5,6 +5,7 @@ package membership
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -436,9 +437,14 @@ func (m *IPMonitor) enforceExpectations() {
 	// interface is placed, no further announcement begins, and it returns so the
 	// queued cleanup runs.
 	stillActive := func() bool { return m.localIsActive(localID) }
-	for iface, ips := range expectations {
+	abandoned := func() {
+		m.logger.Info("ENFORCE: this node is no longer Active; abandoning the rest of this pass so its release can run")
+	}
+	var toPlace []interfaceIPs
+	for _, iface := range slices.Sorted(maps.Keys(expectations)) {
+		ips := expectations[iface]
 		if !stillActive() {
-			m.logger.Info("ENFORCE: this node is no longer Active; abandoning the rest of this pass so its release can run")
+			abandoned()
 			return
 		}
 		var missing []string
@@ -472,50 +478,57 @@ func (m *IPMonitor) enforceExpectations() {
 			m.logger.Info("ENFORCE: not restoring floating IPs this node was told to release",
 				"iface", iface, "count", len(released), "ips", released)
 		}
-		if len(missing) > 0 {
-			m.logger.Info("ENFORCE: Bringing up missing IPs on Active node", "iface", iface, "missingIPs", missing, "status", StatusToString(claim.Status))
-
-			// This pass placed addresses and announced none of them, which run 30
-			// caught doing it for the ones that mattered most: node-1's final 72 of
-			// a 288-address group came up here, live under a holder that had never
-			// announced them (docs/TEST-PLAN.md defect #33, residual half).
-			attempts, skipped, announceErr := placeMissingFloatingIPs(iface, missing,
-				func(iface, ip string) error {
-					m.logger.Info("ENFORCE: About to bring up IP on Active node", "ip", ip, "iface", iface, "status", StatusToString(claim.Status))
-					return network.BringIPup(iface, ip)
-				}, func(iface string, placed []string) ([]string, error) {
-					// Before the announcement, which takes seconds: these are serving.
-					m.recordHeldIPs(localID, iface, ips, m.heldOnInterface)
-					return network.SendGARPBatchWhile(iface, placed, stillActive)
-				})
-
-			for _, attempt := range attempts {
-				if attempt.Err != nil {
-					m.logger.Error("ENFORCE: Failed to bring up IP on Active node", "ip", attempt.IP, "iface", iface, "error", attempt.Err)
-				} else {
-					m.logger.Info("ENFORCE: Successfully brought up IP on Active node", "ip", attempt.IP, "iface", iface)
-				}
-			}
-			// The addresses are up and serving whether or not the announcement
-			// landed, so this is a warning and never changes what the pass did.
-			if announceErr != nil {
-				m.logger.Warn("ENFORCE: failed to announce some placed IPs", "iface", iface, "error", announceErr)
-			}
-			if len(skipped) > 0 {
-				// On this logger rather than packages/network's, which nothing calls
-				// SetLevel on — a line reported there cannot reach the journal at any
-				// logging_level (#61's lesson, #33's positive control).
-				if !stillActive() {
-					m.logger.Info("ENFORCE: stopped announcing; this node is no longer Active",
-						"iface", iface, "skipped", len(skipped), "of", len(missing))
-				} else {
-					m.logger.Debug("ENFORCE: skipped announcing addresses this node no longer holds",
-						"iface", iface, "count", len(skipped), "of", len(missing))
-				}
-			}
-		} else {
+		if len(missing) == 0 {
 			m.logger.Debug("ENFORCE: No missing IPs for interface", "iface", iface)
 			m.recordHeldIPs(localID, iface, ips, m.heldOnInterface)
+			continue
+		}
+		m.logger.Info("ENFORCE: Bringing up missing IPs on Active node", "iface", iface, "missingIPs", missing, "status", StatusToString(claim.Status))
+		toPlace = append(toPlace, interfaceIPs{Iface: iface, IPs: missing})
+	}
+
+	// This pass placed addresses and announced none of them, which run 30
+	// caught doing it for the ones that mattered most: node-1's final 72 of
+	// a 288-address group came up here, live under a holder that had never
+	// announced them (docs/TEST-PLAN.md defect #33, residual half).
+	attempts, announced, finished := placeMissingFloatingIPs(toPlace, stillActive,
+		func(iface, ip string) error {
+			m.logger.Info("ENFORCE: About to bring up IP on Active node", "ip", ip, "iface", iface, "status", StatusToString(claim.Status))
+			return network.BringIPup(iface, ip)
+		}, func(iface string, placed []string) ([]string, error) {
+			// Before the announcement, which takes seconds: these are serving.
+			m.recordHeldIPs(localID, iface, expectations[iface], m.heldOnInterface)
+			return network.SendGARPBatchWhile(iface, placed, stillActive)
+		})
+
+	for _, attempt := range attempts {
+		if attempt.Err != nil {
+			m.logger.Error("ENFORCE: Failed to bring up IP on Active node", "ip", attempt.IP, "iface", attempt.Iface, "error", attempt.Err)
+		} else {
+			m.logger.Info("ENFORCE: Successfully brought up IP on Active node", "ip", attempt.IP, "iface", attempt.Iface)
+		}
+	}
+	if !finished {
+		abandoned()
+		return
+	}
+	for _, on := range announced {
+		// The addresses are up and serving whether or not the announcement
+		// landed, so this is a warning and never changes what the pass did.
+		if on.Err != nil {
+			m.logger.Warn("ENFORCE: failed to announce some placed IPs", "iface", on.Iface, "error", on.Err)
+		}
+		if len(on.Skipped) > 0 {
+			// On this logger rather than packages/network's, which nothing calls
+			// SetLevel on — a line reported there cannot reach the journal at any
+			// logging_level (#61's lesson, #33's positive control).
+			if !stillActive() {
+				m.logger.Info("ENFORCE: stopped announcing; this node is no longer Active",
+					"iface", on.Iface, "skipped", len(on.Skipped), "of", len(on.IPs))
+			} else {
+				m.logger.Debug("ENFORCE: skipped announcing addresses this node no longer holds",
+					"iface", on.Iface, "count", len(on.Skipped), "of", len(on.IPs))
+			}
 		}
 	}
 

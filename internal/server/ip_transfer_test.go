@@ -5,8 +5,10 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/syleron/pulseha/internal/membership"
 	"github.com/syleron/pulseha/rpc"
@@ -259,7 +261,7 @@ func TestAPromotionMovesWhatTheNewActiveCanHost(t *testing.T) {
 		{"the same with nobody to take it from", groups("group", "lone"), groups("group"), "",
 			[]string{"dest:up"}, []string{first, second}},
 		{"the old Active could not host one", groups("group"), groups("group", "lone"), "b",
-			[]string{"source:down", "dest:up", "dest:up"}, []string{first, second, lone}},
+			[]string{"source:down", "dest:up"}, []string{first, second, lone}},
 		{"it has two interfaces for one", groups("group", "lone"),
 			map[string][]string{"eth0": {"group", "lone"}, "eth1": {"lone"}}, "b",
 			[]string{"source:down", "dest:up"}, []string{first, second}},
@@ -293,5 +295,70 @@ func TestAPromotionStillReportsAFailedTransfer(t *testing.T) {
 	s, _, _, events := newTransferTest(t, "", "")
 	if err := s.transferForPromotion("b", "nobody", s.config.Groups["group"]); err == nil || len(*events) > 0 {
 		t.Errorf("a node that is not in the config: %v, did %v", err, *events)
+	}
+}
+
+// interfacePeer acquires addresses. It has no eth0, and answers for the others only once want of
+// them have been asked for.
+type interfacePeer struct {
+	rpc.UnimplementedServerServer
+	mu    sync.Mutex
+	asked []string
+	want  int
+	all   chan struct{}
+}
+
+func (p *interfacePeer) BringUpIP(ctx context.Context, r *rpc.UpIpRequest) (*rpc.UpIpResponse, error) {
+	if r.Iface == "eth0" {
+		return &rpc.UpIpResponse{Message: "interface does not exist"}, nil
+	}
+	p.mu.Lock()
+	if p.asked = append(p.asked, r.Iface); len(p.asked) == p.want {
+		close(p.all)
+	}
+	p.mu.Unlock()
+	select {
+	case <-p.all:
+		return &rpc.UpIpResponse{Success: true, VerificationVersion: 1, VerifiedIps: r.Ips}, nil
+	case <-time.After(3 * time.Second):
+		return nil, errors.New("the other interface was not asked for meanwhile")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// A takeover finished one interface before it began the next, about four seconds each, and
+// gave up at one that the new Active does not have.
+func TestEveryInterfaceIsAcquiredAtOnce(t *testing.T) {
+	s, _, _, _ := newTransferTest(t, "", "")
+	dest := &interfacePeer{want: 2, all: make(chan struct{})}
+	setVoterAddress(t, s, "c", serveVoter(t, dest))
+	s.config.Groups = map[string][]string{"g0": {"10.0.0.1/24"}, "g1": {"10.0.1.1/24"}, "g2": {"10.0.2.1/24"}}
+	s.config.Nodes["c"].IPGroups = map[string][]string{"eth0": {"g0"}, "eth1": {"g1"}, "eth2": {"g2"}}
+
+	err := s.OrchestrateIPFailover("", "c", []string{"10.0.0.1/24", "10.0.1.1/24", "10.0.2.1/24"})
+	if err == nil || !strings.Contains(err.Error(), "eth0") || strings.Contains(err.Error(), "eth1") || strings.Contains(err.Error(), "eth2") {
+		t.Errorf("reported %v, want only the missing interface", err)
+	}
+	got := s.memberList.GetMemberByID("c").GetActiveIPs()
+	slices.Sort(got)
+	if want := []string{"10.0.1.1/24", "10.0.2.1/24"}; !slices.Equal(got, want) {
+		t.Errorf("the new Active is recorded with %v, want %v", got, want)
+	}
+}
+
+// What the source is not asked to release does not depend on its release of the rest.
+func TestAnUnconfirmedReleaseHoldsBackOnlyItsOwnAddresses(t *testing.T) {
+	s, _, _, events := newTransferTest(t, "refuse", "")
+	s.config.Groups["lone"] = []string{"10.0.9.1/32"}
+	s.config.Nodes["c"].IPGroups = map[string][]string{"eth0": {"group", "lone"}}
+	if err := s.transferForPromotion("b", "c", append([]string{"10.0.9.1/32"}, s.config.Groups["group"]...)); err == nil {
+		t.Error("an unconfirmed release reported success")
+	}
+	if !slices.Equal(*events, []string{"source:down", "dest:up"}) {
+		t.Errorf("did %v", *events)
+	}
+	if got := s.memberList.GetMemberByID("c").GetActiveIPs(); !slices.Equal(got, []string{"10.0.9.1/32"}) {
+		t.Errorf("the new Active is recorded with %v, want only the address the source never had", got)
 	}
 }
