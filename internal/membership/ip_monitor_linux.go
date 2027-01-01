@@ -483,8 +483,10 @@ func (m *IPMonitor) enforceExpectations() {
 				func(iface, ip string) error {
 					m.logger.Info("ENFORCE: About to bring up IP on Active node", "ip", ip, "iface", iface, "status", StatusToString(claim.Status))
 					return network.BringIPup(iface, ip)
-				}, func(iface string, ips []string) ([]string, error) {
-					return network.SendGARPBatchWhile(iface, ips, stillActive)
+				}, func(iface string, placed []string) ([]string, error) {
+					// Before the announcement, which takes seconds: these are serving.
+					m.recordHeldIPs(localID, iface, ips, m.heldOnInterface)
+					return network.SendGARPBatchWhile(iface, placed, stillActive)
 				})
 
 			for _, attempt := range attempts {
@@ -513,6 +515,7 @@ func (m *IPMonitor) enforceExpectations() {
 			}
 		} else {
 			m.logger.Debug("ENFORCE: No missing IPs for interface", "iface", iface)
+			m.recordHeldIPs(localID, iface, ips, m.heldOnInterface)
 		}
 	}
 
@@ -556,6 +559,26 @@ func (m *IPMonitor) enforceExpectations() {
 	m.releaseUnassignedIPs(localID)
 
 	m.logger.Debug("ENFORCE: Completed enforceExpectations")
+}
+
+// heldOnInterface returns those of ips that are on iface now.
+func (m *IPMonitor) heldOnInterface(iface string, ips []string) []string {
+	inventory, err := network.BuildIPInventory()
+	if err != nil {
+		m.logger.Warn("ENFORCE: could not read the interfaces to record what this node holds", "error", err)
+		return nil
+	}
+	var held []string
+	for _, ip := range ips {
+		ipOnly, _ := utils.GetCIDR(ip)
+		if ipOnly == nil {
+			continue
+		}
+		if exists, on, err := inventory.Exists(ipOnly.String()); err == nil && exists && on == iface {
+			held = append(held, ip)
+		}
+	}
+	return held
 }
 
 // keepFloatingIPsSecondary reseats the floating IPs on iface that have become the
