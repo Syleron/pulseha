@@ -2515,7 +2515,7 @@ func (s *Server) performPromotionAsync(targetNodeID string, ips []string, forceD
 			if demotionFailed {
 				source = ""
 			} // explicit force policy, not a verified release
-			if err := s.OrchestrateIPFailover(source, targetNodeID, allIPs); err != nil {
+			if err := s.transferForPromotion(source, targetNodeID, allIPs); err != nil {
 				s.logger.Error("PROMOTE_ASYNC: Address acquisition incomplete; no completed-transfer broadcast", "error", err)
 				return
 			} else {
@@ -4466,6 +4466,8 @@ func (s *Server) AssignGroupToNode(ctx context.Context, req *rpc.AssignGroupRequ
 	// Add group to interface
 	s.config.Lock()
 	node.IPGroups[req.Interface] = append(node.IPGroups[req.Interface], req.GroupName)
+	recordAssignment(s.config, groupAssignment{req.NodeId, req.Interface, req.GroupName},
+		s.loadConfigStamp().version, s.config.Pulse.LocalNode)
 	s.config.Unlock()
 
 	// Save config
@@ -4656,6 +4658,8 @@ func (s *Server) commitGroupUnassign(req *rpc.UnassignGroupRequest) (*rpc.Unassi
 	if len(node.IPGroups[req.Interface]) == 0 {
 		delete(node.IPGroups, req.Interface)
 	}
+	recordAssignment(s.config, groupAssignment{req.NodeId, req.Interface, req.GroupName},
+		s.loadConfigStamp().version, s.config.Pulse.LocalNode)
 	s.config.Unlock()
 
 	// Save config
@@ -6156,6 +6160,14 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			}
 		}
 
+		// What was assigned or unassigned since, or at the same moment, and the sender had not
+		// heard of. An unversioned config is taken as it is, like the rest of it.
+		asOf := incomingStamp.version
+		if incomingStamp.isEmpty() {
+			asOf = s.loadConfigStamp().version + 1
+		}
+		reassertAssignments := keepNewerAssignments(s.config.AssignmentChanges, newConfig, asOf)
+
 		// The stamp this content is about to be held at travels to disk with it
 		// (#123), by the same rule adoptConfigStamp applies below: never lower
 		// than what is held, and unchanged by an unversioned payload.
@@ -6244,7 +6256,12 @@ func (s *Server) ConfigSync(ctx context.Context, req *rpc.ConfigSyncRequest) (*r
 			s.logger.Info("CONFIG_SYNC: publishing who is a member, which the adopted config had not heard of",
 				"sender", senderID, "nodes", reassertMembers, "adopted_version", incomingStamp.version)
 		}
-		if reassertOwnID || reassertOwnCert || reassertOwnWitness || reassertOwnMaintenance || len(reassertMembers) > 0 {
+		if len(reassertAssignments) > 0 {
+			s.logger.Info("CONFIG_SYNC: publishing group assignments, which the adopted config had not heard of",
+				"sender", senderID, "changes", describeAssignments(reassertAssignments), "adopted_version", incomingStamp.version)
+		}
+		if reassertOwnID || reassertOwnCert || reassertOwnWitness || reassertOwnMaintenance || len(reassertMembers) > 0 ||
+			len(reassertAssignments) > 0 {
 			s.markConfigDirty()
 		}
 
@@ -8810,6 +8827,9 @@ func (s *Server) markConfigDirty() {
 	if err != nil {
 		origin = ""
 	}
+	s.config.Lock()
+	recordOtherAssignments(s.config, s.loadConfigStamp().version, origin)
+	s.config.Unlock()
 	stamp := s.nextConfigStamp(origin)
 	// Mirrored to disk so a restart resumes this clock instead of starting at
 	// zero (#123). A failed write is a stamp one behind on the next start, which

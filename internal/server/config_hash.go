@@ -63,6 +63,8 @@ func sharedConfigHash(cfg *config.Config) (string, error) {
 	delete(decoded, persistedStampKey)
 	// See config.Config.Removed. What a removal changes, the nodes, is covered.
 	delete(decoded, removedNodesKey)
+	// See config.Config.AssignmentChanges. The assignments themselves are covered.
+	delete(decoded, assignmentChangesKey)
 
 	canonicalise(decoded)
 
@@ -94,6 +96,9 @@ func (s *Server) configHash() (string, error) {
 
 // removedNodesKey is the JSON name of config.Config.Removed.
 const removedNodesKey = "removed_nodes"
+
+// assignmentChangesKey is the JSON name of config.Config.AssignmentChanges.
+const assignmentChangesKey = "assignment_changes"
 
 // locallyPreservedFields are the JSON names of the fields ConfigSync keeps from
 // the local config rather than adopting from a peer. Kept in step with that

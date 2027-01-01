@@ -16,7 +16,11 @@ placement or announcement work rather than claiming completion.
 
 Before changing either node, orchestration validates every requested address and
 its source/destination interface mapping. Missing or ambiguous mappings reject
-the entire plan. For a named source, all release batches must confirm success
+the entire plan. A promotion in active-passive is the exception (END-3918): an
+address the new Active has no single interface for is left out of the plan and
+logged, and the others are moved. One that only the source has no single
+interface for is acquired without asking the source to release it: that node has
+been demoted by then, which took down every floating IP. For a named source, all release batches must confirm success
 before any destination batch is requested. A destination failure returns an
 error; confirmed portions are retained in ownership bookkeeping and unconfirmed
 portions are not credited as completed transfers. There is no blind rollback

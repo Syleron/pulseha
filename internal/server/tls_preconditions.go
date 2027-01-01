@@ -237,14 +237,16 @@ func (s *Server) applyTLSMode(value string) *rpc.UpdateConfigResponse {
 		s.logger.Error("Failed to update tls_mode", "error", err)
 		return refuse("%v", err)
 	}
-	s.Unlock()
-	s.logger.Info("Cluster TLS mode changed", "tls_mode", value)
 	// Stamps a new config version and wakes the broadcaster, which is what keeps
 	// retrying at a peer the push below could not reach. Its own dials are on the
 	// new terms, so they fail against a peer that has not flipped yet and succeed
 	// once it has -- which is the right way round: the broadcaster repairs a peer
 	// that took the change and lost it, and the push is what delivers it first.
+	//
+	// Under the lock, as everywhere else: it changes the config.
 	s.markConfigDirty()
+	s.Unlock()
+	s.logger.Info("Cluster TLS mode changed", "tls_mode", value)
 
 	// Hand it to the peers on the old terms, before this node's own listener and
 	// dials move onto the new ones.
