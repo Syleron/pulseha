@@ -320,6 +320,11 @@ func SendGARP(iface, ip string) error {
 // bound exists only to cap process and socket count, not to ration work.
 const garpFanout = 32
 
+// announceSlots bounds the same across every batch of this process. Interfaces are announced
+// side by side, and garpFanout limits each batch on its own: 549 at once has overloaded a node
+// (docs/TEST-PLAN.md defect #63).
+var announceSlots = make(chan struct{}, 4*garpFanout)
+
 // garpTimeout caps a single arping.
 //
 // The batch below ends in an unconditional wg.Wait(), so without a deadline one
@@ -443,6 +448,8 @@ func sendGARPBatch(iface string, ips []string, announce announceFunc, absent abs
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			announceSlots <- struct{}{}
+			defer func() { <-announceSlots }()
 
 			if absent != nil && absent(iface, ip) {
 				// Released between the caller listing it and its turn here. Not a

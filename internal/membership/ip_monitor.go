@@ -574,6 +574,19 @@ func (m *IPMonitor) clearReleasedLocked(iface string, ips []string) {
 	}
 }
 
+// GiveBackIPs ends the release protection of ips on iface, for a command on this node that
+// assigns them to it again. Without it a group that was deleted, or unassigned, and set up again
+// within releaseGraceWindow stayed down for the rest of it. Unlike a config that is read again,
+// such a command is newer than the release. It expects nothing: that comes from the config.
+func (m *IPMonitor) GiveBackIPs(iface string, ips []string) {
+	if m == nil {
+		return
+	}
+	m.Lock()
+	defer m.Unlock()
+	m.clearReleasedLocked(iface, ips)
+}
+
 // restoreSuppressed reports whether ip must be left down on iface because this
 // node was recently told to release it.
 func (m *IPMonitor) restoreSuppressed(iface, ip string) bool {
@@ -1069,9 +1082,30 @@ type placeAttempt struct {
 	Err error
 }
 
+// interfaceIPs is some of an interface's addresses.
+type interfaceIPs struct {
+	Iface string
+	IPs   []string
+}
+
+// announcement is how announcing one interface's addresses went.
+type announcement struct {
+	interfaceIPs
+	Skipped []string
+	Err     error
+}
+
 // placeMissingFloatingIPs brings up each missing address and announces the whole
-// set it attempted, in one batch, letting the announcement decide which of them
-// the interface actually holds.
+// set it attempted, in one batch per interface, letting the announcement decide which
+// of them the interface actually holds.
+//
+// Every interface has its addresses before any of them is announced, and the announcements
+// then run at once. An announcement takes about four seconds, and with one interface finished
+// before the next was begun a takeover left the second one's addresses down for that long.
+//
+// The addresses go up one interface after another all the same: a group can be assigned to two
+// interfaces of a node, and its addresses would otherwise end up on both. keepGoing is asked
+// before each interface; once it reports false nothing more is started and finished is false.
 //
 // docs/TEST-PLAN.md defect #33, residual half. The over-announcing half was
 // announcing an address the node had lost; this is the reverse and the more
@@ -1094,22 +1128,31 @@ type placeAttempt struct {
 // Announcement failures come back separately from placement failures: the
 // addresses are up and serving either way, and a switch relearns them on the
 // next ARP exchange regardless.
-func placeMissingFloatingIPs(iface string, missing []string,
+func placeMissingFloatingIPs(missing []interfaceIPs,
+	keepGoing func() bool,
 	bringUp func(iface, ip string) error,
 	announce func(iface string, ips []string) ([]string, error),
-) (attempts []placeAttempt, skipped []string, announceErr error) {
+) (attempts []placeAttempt, announced []announcement, finished bool) {
 
-	if len(missing) == 0 {
-		return nil, nil, nil
+	for _, on := range missing {
+		if !keepGoing() {
+			return attempts, nil, false
+		}
+		for _, ip := range on.IPs {
+			attempts = append(attempts, placeAttempt{Iface: on.Iface, IP: ip, Err: bringUp(on.Iface, ip)})
+		}
 	}
 
-	attempts = make([]placeAttempt, 0, len(missing))
-	for _, ip := range missing {
-		attempts = append(attempts, placeAttempt{Iface: iface, IP: ip, Err: bringUp(iface, ip)})
+	announced = make([]announcement, len(missing))
+	var wg sync.WaitGroup
+	for i, on := range missing {
+		wg.Go(func() {
+			skipped, err := announce(on.Iface, on.IPs)
+			announced[i] = announcement{interfaceIPs: on, Skipped: skipped, Err: err}
+		})
 	}
-
-	skipped, announceErr = announce(iface, missing)
-	return attempts, skipped, announceErr
+	wg.Wait()
+	return attempts, announced, true
 }
 
 // recordHeldIPs adds to the local member's claim those of ips that are up on iface. heldOn
