@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
-	"sort"
+	"slices"
 
 	"github.com/syleron/pulseha/internal/client"
 	"github.com/syleron/pulseha/internal/membership"
@@ -207,25 +208,37 @@ func (s *Server) transferIPBatch(ctx context.Context, cfg *config.Config, nodeID
 	return err
 }
 
-func (s *Server) transferInterfaces(cfg *config.Config, nodeID string, plan map[string][]string, up bool) error {
-	// Bounded per-interface operations. Sort for repeatable partial outcomes and
-	// stop on failure; a retry re-verifies already completed addresses idempotently.
-	ifaces := make([]string, 0, len(plan))
-	for iface := range plan {
-		ifaces = append(ifaces, iface)
-	}
-	sort.Strings(ifaces)
-	for _, iface := range ifaces {
-		timeout := membership.DemotionTimeoutFor(len(plan[iface]))
-		if up {
-			timeout = bringUpTimeoutFor(len(plan[iface]))
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		err := s.transferIPBatch(ctx, cfg, nodeID, iface, plan[iface], up)
+// releaseInterfaces takes plan's addresses off a node, one interface after another in a fixed
+// order. It stops at the first that is not confirmed: nothing may be acquired then, and the less
+// has been taken down the better.
+func (s *Server) releaseInterfaces(cfg *config.Config, nodeID string, plan map[string][]string) error {
+	for _, iface := range slices.Sorted(maps.Keys(plan)) {
+		ctx, cancel := context.WithTimeout(context.Background(), membership.DemotionTimeoutFor(len(plan[iface])))
+		err := s.transferIPBatch(ctx, cfg, nodeID, iface, plan[iface], false)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("node %s interface %s: %w", nodeID, iface, err)
 		}
+	}
+	return nil
+}
+
+// acquireInterfaces brings plan's addresses up on a node, on every interface at once. One that
+// fails does not hold back the others: nobody else has their addresses either. A retry verifies
+// again what is up already.
+func (s *Server) acquireInterfaces(cfg *config.Config, nodeID string, plan map[string][]string) error {
+	// They share the node's limit on announcements, so each is given the time for all of them.
+	total := 0
+	for _, ips := range plan {
+		total += len(ips)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), bringUpTimeoutFor(total))
+	defer cancel()
+	err := membership.OnEachInterface(plan, func(iface string, ips []string) error {
+		return s.transferIPBatch(ctx, cfg, nodeID, iface, ips, true)
+	})
+	if err != nil {
+		return fmt.Errorf("node %s: %w", nodeID, err)
 	}
 	return nil
 }
@@ -310,7 +323,5 @@ func (s *Server) transferForPromotion(source, target string, ips []string) error
 		s.logger.Warn("PROMOTE_ASYNC: the new Active cannot host some floating IPs; moving the others",
 			"node_id", target, "ips", left, "reasons", reasons)
 	}
-	return errors.Join(
-		s.OrchestrateIPFailover(source, target, fromSource),
-		s.OrchestrateIPFailover("", target, onlyTarget))
+	return s.orchestrateIPFailover(source, target, fromSource, onlyTarget)
 }

@@ -1,8 +1,12 @@
 package membership
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -640,12 +644,7 @@ func (m *Member) BringUpIPs(ips []string) error {
 	}
 
 	if m.IsLocal() {
-		for iface, ipList := range ifaceToIPs {
-			if err := m.bringUpIPsLocally(iface, ipList); err != nil {
-				return err
-			}
-		}
-		return nil
+		return OnEachInterface(ifaceToIPs, m.bringUpIPsLocally)
 	}
 
 	// Remote: send one RPC per interface
@@ -653,13 +652,34 @@ func (m *Member) BringUpIPs(ips []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize client for member %s: %w", m.Hostname, err)
 	}
-	for iface, ipList := range ifaceToIPs {
+	return OnEachInterface(ifaceToIPs, func(iface string, ipList []string) error {
 		m.logger.Debug("Sending request to bring up IPs", "count", len(ipList), "hostname", m.Hostname, "iface", iface)
-		if _, err := peer.Send(client.ProtoFunction(client.SendBringUpIP), &rpc.UpIpRequest{Iface: iface, Ips: ipList}); err != nil {
-			return err
-		}
+		_, err := peer.Send(client.ProtoFunction(client.SendBringUpIP), &rpc.UpIpRequest{Iface: iface, Ips: ipList})
+		return err
+	})
+}
+
+// OnEachInterface brings addresses up on every interface of plan at once, and returns when all
+// have finished, with the errors of those that failed.
+//
+// Each takes about four seconds, nearly all of it spent announcing. One after another, a
+// takeover left the last interface's addresses down for all of it, and an interface that the
+// node does not have kept the ones after it down until the enforce pass came round.
+//
+// No address may be on two interfaces of plan: it could come up on both.
+func OnEachInterface(plan map[string][]string, bringUp func(iface string, ips []string) error) error {
+	ifaces := slices.Sorted(maps.Keys(plan))
+	errs := make([]error, len(ifaces))
+	var wg sync.WaitGroup
+	for i, iface := range ifaces {
+		wg.Go(func() {
+			if err := bringUp(iface, plan[iface]); err != nil {
+				errs[i] = fmt.Errorf("interface %s: %w", iface, err)
+			}
+		})
 	}
-	return nil
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // bringUpIPsLocally brings up IPs on the local node
@@ -762,7 +782,17 @@ func (m *Member) BringDownIPs(ips []string) error {
 		// A demotion names every address of every group. One whose group has no interface here is
 		// normally not up, and must not keep the others up: the node could then not be demoted at
 		// all (END-3918). If it is up, because its assignment has just gone, it is taken off the
-		// interface it is on.
+		// interface it is on. The same goes for one whose interface this node does not have.
+		for iface, ipList := range ifaceToIPs {
+			if exists, _ := network.InterfaceExist(iface); exists {
+				continue
+			}
+			if m.memberList != nil && m.memberList.ipMonitor != nil {
+				m.memberList.ipMonitor.RemoveExpectedIPs(iface, ipList)
+			}
+			unassigned = append(unassigned, ipList...)
+			delete(ifaceToIPs, iface)
+		}
 		if len(unassigned) > 0 {
 			inventory, err := network.BuildIPInventory()
 			if err != nil {
@@ -779,6 +809,7 @@ func (m *Member) BringDownIPs(ips []string) error {
 			}
 		}
 
+		var errs []error
 		for iface, ipList := range ifaceToIPs {
 			// Update the IP monitor if available
 			if m.memberList != nil && m.memberList.ipMonitor != nil {
@@ -793,11 +824,11 @@ func (m *Member) BringDownIPs(ips []string) error {
 			for _, ip := range ipList {
 				m.logger.Info("Bringing down IP on interface", "ip", ip, "iface", iface)
 				if err := network.BringIPdown(iface, ip); err != nil {
-					return fmt.Errorf("failed to bring down IP %s on interface %s: %v", ip, iface, err)
+					errs = append(errs, fmt.Errorf("failed to bring down IP %s on interface %s: %w", ip, iface, err))
 				}
 			}
 		}
-		return nil
+		return errors.Join(errs...)
 	}
 
 	ifaceToIPs, err := m.groupIPsByInterface(ips)
@@ -810,13 +841,14 @@ func (m *Member) BringDownIPs(ips []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize client for member %s: %w", m.Hostname, err)
 	}
+	var errs []error
 	for iface, ipList := range ifaceToIPs {
 		m.logger.Debug("Sending request to bring down IPs", "count", len(ipList), "hostname", m.Hostname, "iface", iface)
 		if _, err := peer.Send(client.ProtoFunction(client.SendBringDownIP), &rpc.DownIpRequest{Iface: iface, Ips: ipList}); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("interface %s: %w", iface, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // sameAddress reports whether a and b are one address and mask, however they are written: an

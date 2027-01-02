@@ -8,7 +8,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -520,4 +522,36 @@ func TestAnnouncementsRunToCompletionWhileTheCallerKeepsGoing(t *testing.T) {
 	if err != nil || len(skipped) != 0 || announced != len(ips) {
 		t.Errorf("announced=%d skipped=%v err=%v, want all %d announced", announced, skipped, err, len(ips))
 	}
+}
+
+// Interfaces are announced side by side, and each batch limits only itself.
+func TestBatchesShareOneLimitOnAnnouncements(t *testing.T) {
+	shared := announceSlots
+	defer func() { announceSlots = shared }()
+	synctest.Test(t, func(t *testing.T) {
+		announceSlots = make(chan struct{}, cap(shared)) // time stands still while one from outside is waited for
+		ips := make([]string, 2*garpFanout)
+		var running, peak, total atomic.Int32
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				_, err := sendGARPBatch("enX0", ips, func(string, string) error {
+					n := running.Add(1)
+					defer running.Add(-1)
+					for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+					}
+					total.Add(1)
+					time.Sleep(4 * time.Second)
+					return nil
+				}, nil)
+				if err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if int(peak.Load()) != cap(announceSlots) || int(total.Load()) != 8*len(ips) {
+			t.Errorf("announced %d of %d, %d at once; want all, %d at once", total.Load(), 8*len(ips), peak.Load(), cap(announceSlots))
+		}
+	})
 }

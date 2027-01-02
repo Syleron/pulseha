@@ -8126,15 +8126,27 @@ func (s *Server) preflightBind(ip, port string) error {
 // acquisition whose takeover policy has already been decided by the caller;
 // it is not evidence that a missing owner has been fenced.
 func (s *Server) OrchestrateIPFailover(oldNodeID, newNodeID string, ips []string) error {
+	return s.orchestrateIPFailover(oldNodeID, newNodeID, ips, nil)
+}
+
+// orchestrateIPFailover is OrchestrateIPFailover that also brings up unowned, addresses which
+// oldNodeID is not asked to release. They come up with the others, and even when the release of
+// the others is not confirmed.
+func (s *Server) orchestrateIPFailover(oldNodeID, newNodeID string, ips, unowned []string) error {
 	cfg := s.currentConfig()
 	requested, err := canonicalTransferIPs(ips)
 	if err != nil {
 		return err
 	}
-	if len(requested) == 0 {
+	unowned, err = canonicalTransferIPs(unowned)
+	if err != nil {
+		return err
+	}
+	all := slices.Concat(requested, unowned)
+	if len(all) == 0 {
 		return nil
 	}
-	newPlan, err := planIPTransfer(cfg, newNodeID, requested)
+	newPlan, err := planIPTransfer(cfg, newNodeID, all)
 	if err != nil {
 		return fmt.Errorf("destination preflight: %w", err)
 	}
@@ -8144,15 +8156,19 @@ func (s *Server) OrchestrateIPFailover(oldNodeID, newNodeID string, ips []string
 		if err != nil {
 			return fmt.Errorf("source preflight: %w", err)
 		}
-		if err = s.transferInterfaces(cfg, oldNodeID, oldPlan, false); err != nil {
-			return fmt.Errorf("source release unconfirmed; destination not requested: %w", err)
+		if err = s.releaseInterfaces(cfg, oldNodeID, oldPlan); err != nil {
+			err = fmt.Errorf("source release unconfirmed; destination not requested: %w", err)
+			if len(unowned) > 0 {
+				err = errors.Join(err, s.orchestrateIPFailover("", newNodeID, unowned, nil))
+			}
+			return err
 		}
 	}
-	if err = s.transferInterfaces(cfg, newNodeID, newPlan, true); err != nil {
+	if err = s.acquireInterfaces(cfg, newNodeID, newPlan); err != nil {
 		return fmt.Errorf("destination acquisition incomplete (partial results retained): %w", err)
 	}
 	s.logger.Info("IP_FAILOVER: Verified requested address acquisition", "old_node", oldNodeID,
-		"new_node", newNodeID, "ip_count", len(requested), "source_verified", len(oldPlan) > 0)
+		"new_node", newNodeID, "ip_count", len(all), "source_verified", len(oldPlan) > 0)
 	return nil
 }
 
