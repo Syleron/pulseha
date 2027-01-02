@@ -574,6 +574,19 @@ func (m *IPMonitor) clearReleasedLocked(iface string, ips []string) {
 	}
 }
 
+// GiveBackIPs ends the release protection of ips on iface, for a command on this node that
+// assigns them to it again. Without it a group that was deleted, or unassigned, and set up again
+// within releaseGraceWindow stayed down for the rest of it. Unlike a config that is read again,
+// such a command is newer than the release. It expects nothing: that comes from the config.
+func (m *IPMonitor) GiveBackIPs(iface string, ips []string) {
+	if m == nil {
+		return
+	}
+	m.Lock()
+	defer m.Unlock()
+	m.clearReleasedLocked(iface, ips)
+}
+
 // restoreSuppressed reports whether ip must be left down on iface because this
 // node was recently told to release it.
 func (m *IPMonitor) restoreSuppressed(iface, ip string) bool {

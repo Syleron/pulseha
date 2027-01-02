@@ -4495,6 +4495,12 @@ func (s *Server) AssignGroupToNode(ctx context.Context, req *rpc.AssignGroupRequ
 			node := s.config.Nodes[localID]
 			if node != nil {
 				iface := req.Interface
+				// Only this group: another one's address can be on its way out. In
+				// active-active the coordinator says who gets them, and its bring-up
+				// ends the protection.
+				if s.config.Pulse.Mode != "active-active" {
+					s.ipMonitor.GiveBackIPs(iface, s.config.Groups[req.GroupName])
+				}
 				ifaceIPs := s.expectedIfaceIPs(localID, iface)
 				s.ipMonitor.ClearExpectedIPs(iface)
 				if len(ifaceIPs) > 0 {
