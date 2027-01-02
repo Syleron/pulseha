@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+// Quorum Voting Types
+enum VoteType {
+    NODE_STATUS = 0;
+    IP_REDISTRIBUTION = 1;
+    CONFIG_CHANGE = 2;
+}
+
+enum VoteDecision {
+    YES = 0;
+    NO = 1;
+    ABSTAIN = 2;
+}
+
+// Quorum Voting Messages
+message StartVotingSessionRequest {
+    VoteType type = 1;
+    string subject = 2;
+    string description = 3;
+    int64 timeout_seconds = 4;
+}
+
+message StartVotingSessionResponse {
+    bool success = 1;
+    string message = 2;
+    string session_id = 3;
+}
+
+message CastVoteRequest {
+    string session_id = 1;
+    string voter_id = 2;
+    VoteDecision decision = 3;
+}
+
+message CastVoteResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message GetVotingResultRequest {
+    string session_id = 1;
+}
+
+message VotingSessionResult {
+    bool passed = 1;
+    int32 yes_count = 2;
+    int32 no_count = 3;
+    int32 total_votes = 4;
+    bool quorum_met = 5;
+    int64 completed_at = 6; // Unix timestamp
+}
+
+message GetVotingResultResponse {
+    bool success = 1;
+    string message = 2;
+    VotingSessionResult result = 3;
+}
+
+message GetVotingSessionsRequest {
+    bool include_completed = 1;
+}
+
+message VotingSessionInfo {
+    string id = 1;
+    VoteType type = 2;
+    string subject = 3;
+    string description = 4;
+    int64 start_time = 5; // Unix timestamp
+    int64 end_time = 6; // Unix timestamp
+    bool completed = 7;
+    VotingSessionResult result = 8;
+}
+
+message GetVotingSessionsResponse {
+    bool success = 1;
+    string message = 2;
+    repeated VotingSessionInfo sessions = 3;
+}
+
+message GetVotingSessionDetailsRequest {
+    string session_id = 1;
+}
+
+message Vote {
+    string voter_id = 1;
+    VoteDecision decision = 2;
+    int64 timestamp = 3; // Unix timestamp
+}
+
+message GetVotingSessionDetailsResponse {
+    bool success = 1;
+    string message = 2;
+    VotingSessionInfo session = 3;
+    repeated Vote votes = 4;
+}
+
+// Explicit peer decision. Older servers return Unimplemented and cannot vote.
+message RequestVoteRequest {
+    string session_id = 1;
+    string initiator_id = 2;
+    string vote_type = 3;
+    string subject = 4;
+    string description = 5;
+    repeated string member_ids = 6;
+    int64 epoch = 7;
+    int64 expires_at_unix_milli = 8;
+    string cluster_token = 9;
+    // v2: prepare promises a ballot; accept records the recovered proposal.
+    string phase = 10;
+    uint64 ballot = 11;
+}
+
+message RequestVoteResponse {
+    string session_id = 1;
+    string voter_id = 2;
+    int64 epoch = 3;
+    bool granted = 4;
+    string reason = 5;
+    uint32 protocol_version = 6;
+    string phase = 7;
+    uint64 ballot = 8;
+    uint64 promised_ballot = 9;
+    string promised_by = 10;
+    uint64 accepted_ballot = 11;
+    string accepted_by = 12;
+    string accepted_subject = 13;
+}

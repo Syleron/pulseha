@@ -1,19 +1,19 @@
 /*
-   PulseHA - HA Cluster Daemon
-   Copyright (C) 2017-2021  Andrew Zak <andrew@linux.com>
+PulseHA - HA Cluster Daemon
+Copyright (C) 2017-2021  Andrew Zak <andrew@linux.com>
 
-   This program is free software: you can redistribute it and/or modify
-   it under the terms of the GNU Affero General Public License as published
-   by the Free Software Foundation, either version 3 of the License, or
-   (at your option) any later version.
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published
+by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
 
-   This program is distributed in the hope that it will be useful,
-   but WITHOUT ANY WARRANTY; without even the implied warranty of
-   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-   GNU Affero General Public License for more details.
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
 
-   You should have received a copy of the GNU Affero General Public License
-   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 package utils
 
@@ -25,7 +25,7 @@ func TestValidIPAddress(t *testing.T) {
 	err := ValidIPAddress("192.168.63.200/24")
 
 	if err != nil {
-		t.Errorf(err.Error())
+		t.Error(err.Error())
 	}
 }
 
@@ -50,7 +50,7 @@ func TestGetHostname(t *testing.T) {
 	_, err := GetHostname()
 
 	if err != nil {
-		t.Errorf(err.Error())
+		t.Error(err.Error())
 	}
 }
 
@@ -88,6 +88,14 @@ func TestSanitizeIPv6(t *testing.T) {
 
 func TestFormatIPv6(t *testing.T) {
 	ipv6 := FormatIPv6("2001:db8:85a3::8a2e:370:7334")
+
+	if ipv6 != "[2001:db8:85a3::8a2e:370:7334]" {
+		t.Fail()
+	}
+}
+
+func TestFormatIPv6AlreadyBracketed(t *testing.T) {
+	ipv6 := FormatIPv6("[2001:db8:85a3::8a2e:370:7334]")
 
 	if ipv6 != "[2001:db8:85a3::8a2e:370:7334]" {
 		t.Fail()

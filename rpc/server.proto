@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package rpc;
+
+option go_package = "github.com/syleron/pulseha/rpc";
+
+import "rpc/address.proto";
+import "rpc/config.proto";
+import "rpc/membership.proto";
+import "rpc/node.proto";
+import "rpc/status.proto";
+import "rpc/voting.proto";
+import "rpc/witness.proto";
+
+// Server Service
+// -----------------------------------------------------------------------------
+// Inter-node service used for state synchronization, quorum voting, and
+// operational actions (IP bring up/down, health checks, removal, etc.).
+service Server {
+    rpc ConfigSync(ConfigSyncRequest) returns (ConfigSyncResponse) {}
+    // Pull, not push: a node that has detected its own config diverged asks the
+    // coordinator for the authoritative copy. See FetchConfigRequest.
+    rpc FetchConfig(FetchConfigRequest) returns (FetchConfigResponse) {}
+    rpc MakePassive(MakePassiveRequest) returns (MakePassiveResponse) {}
+    rpc BringUpIP(UpIpRequest) returns (UpIpResponse) {}
+    rpc BringDownIP(DownIpRequest) returns (DownIpResponse) {}
+    rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse) {}
+    // Asked of a node about to be given addresses. See FindAddressHolderRequest.
+    rpc FindAddressHolder(FindAddressHolderRequest) returns (FindAddressHolderResponse) {}
+    rpc Logs(LogsRequest) returns (LogsResponse) {}
+    rpc Remove(RemoveRequest) returns (RemoveResponse) {}
+    rpc CoordinateRemoval(CoordinateRemovalRequest) returns (CoordinateRemovalResponse) {}
+    // Quorum voting methods
+    rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse) {}
+    rpc StartVotingSession(StartVotingSessionRequest) returns (StartVotingSessionResponse) {}
+    rpc CastVote(CastVoteRequest) returns (CastVoteResponse) {}
+    rpc GetVotingResult(GetVotingResultRequest) returns (GetVotingResultResponse) {}
+    // Maintenance — forwarded from the initiating node so the target manages its own state
+    rpc SetMaintenance(SetMaintenanceRequest) returns (SetMaintenanceResponse) {}
+    // What the responder can see. Every member answers with its own Claim; the
+    // cluster's Witness also reports each peer as obtained by a round-trip made
+    // for this report. See WitnessReportResponse.
+    rpc WitnessReport(WitnessReportRequest) returns (WitnessReportResponse) {}
+    // The responder's build and the state of its machine. See NodeReport.
+    rpc ReportNode(ReportNodeRequest) returns (NodeReport) {}
+}
