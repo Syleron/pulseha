@@ -604,7 +604,7 @@ func (s *Server) leaveCluster() {
 	left := next.Pulse.LocalNode
 	s.leftAs.Store(&left)
 	next.Nodes, next.Groups, next.Removed = make(map[string]*config.Node), make(map[string][]string), nil
-	next.AssignmentChanges = nil
+	next.RecentChanges = nil
 	next.Pulse.LocalNode, next.Pulse.ClusterToken = "", ""
 	s.config = next
 	serving := s.grpcServer

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -1081,6 +1082,8 @@ func (h *HealthChecker) checkForActiveNodeFailure() {
 		return
 	}
 
+	h.releaseRemovedFrom(config, members)
+
 	// Active-passive tolerates exactly one Active node. If more than one is
 	// Active the scan above picked one of them arbitrarily, so consolidate now
 	// and re-evaluate failover next cycle against a single-Active view.
@@ -1569,12 +1572,11 @@ func (h *HealthChecker) reconcileActiveActive(members map[string]*Member) {
 		return
 	}
 	// Whoever is Coordinator: the role can come to this node at any time.
-	h.noteConfigured(cfg)
+	h.releaseRemovedFrom(cfg, members)
 	localID, err := cfg.GetLocalNodeUUID()
 	if err != nil {
 		return
 	}
-	h.releaseRemoved(cfg, members[localID])
 	if clusterCoordinator(members, h.failoverGrace()) != localID {
 		return
 	}
@@ -1897,23 +1899,71 @@ func (h *HealthChecker) noteConfigured(cfg *config.Config) {
 // its config. One that is added again can be given to it just before the config says so.
 const removedAddressGrace = 5 * time.Second
 
+// unknownAddressGrace is the same for an address that this node has never had in its config. The
+// config with it can be late, and an address that is released is not restored for a minute.
+const unknownAddressGrace = 30 * time.Second
+
+// bareAddress returns ip without its mask, in the one form that an address has.
+func bareAddress(ip string) string {
+	addr, _, _ := strings.Cut(ip, "/")
+	if parsed, err := netip.ParseAddr(addr); err == nil {
+		return parsed.String()
+	}
+	return addr
+}
+
+// releaseRemovedFrom is releaseRemoved for the config of this pass, which it notes first.
+func (h *HealthChecker) releaseRemovedFrom(cfg *config.Config, members map[string]*Member) {
+	if cfg == nil {
+		return
+	}
+	h.noteConfigured(cfg)
+	if localID, err := cfg.GetLocalNodeUUID(); err == nil {
+		h.releaseRemoved(cfg, members[localID])
+	}
+}
+
 // releaseRemoved takes down the addresses this node holds that have been removed from the
 // config. `remove-ip` has them released first and removes them after that. A Coordinator that
 // had not heard of the removal saw them as lost in between and placed them again, and as they
 // are in no group any more, no enforce pass ever took them down.
+//
+// In active-passive as well: one node can add an address to a group while another deletes the
+// group, and the address is then up on the Active and in no group (END-2747). This node need not
+// have seen a config with it: it can be told to bring the address up first. What it holds was
+// given to it by PulseHA, so the machine's other addresses are never among them.
 func (h *HealthChecker) releaseRemoved(cfg *config.Config, local *Member) {
 	if h.server == nil || local == nil {
 		return
 	}
+	// As addresses, since a config can write one in another way than this node holds it.
+	configured := make(map[string]bool)
 	cfg.Lock()
-	known := cfg.Nodes[local.ID] != nil
+	node := cfg.Nodes[local.ID]
+	if node != nil {
+		configured[bareAddress(node.IP)] = true // never the one it is reached at
+	}
+	for _, ips := range cfg.Groups {
+		for _, ip := range ips {
+			configured[bareAddress(ip)] = true
+		}
+	}
 	cfg.Unlock()
-	if !known {
+	if node == nil {
 		return // a config without this node does not say what it should hold
 	}
 	held := local.GetActiveIPs()
 
 	h.configuredMu.Lock()
+	if h.removedHeld == nil {
+		h.removedHeld = make(map[string]time.Time)
+	}
+	for _, ip := range held {
+		if _, noted := h.removedHeld[ip]; !noted && !configured[bareAddress(ip)] {
+			h.removedHeld[ip] = time.Now().Add(unknownAddressGrace - removedAddressGrace)
+		}
+	}
+	maps.DeleteFunc(h.removedHeld, func(ip string, _ time.Time) bool { return configured[bareAddress(ip)] })
 	var release []string
 	for ip, since := range h.removedHeld {
 		switch {

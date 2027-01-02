@@ -81,12 +81,12 @@ type Config struct {
 	//
 	// Not part of the fingerprint: a build without the field drops it from what it sends.
 	Removed []RemovedNode `json:"removed_nodes,omitempty"`
-	// AssignmentChanges says when each group assignment was last changed, so that a node
-	// taking over another's config can tell which of the two knows more about it. Nil in a
-	// config that no build with the field has published.
+	// RecentChanges says when each group, floating IP and assignment was last changed, so that
+	// a node taking over another's config can tell which of the two knows more about it. Nil in
+	// a config that no build with the field has published.
 	//
 	// Not part of the fingerprint, for the same reason.
-	AssignmentChanges *AssignmentChanges `json:"assignment_changes,omitempty"`
+	RecentChanges *RecentChanges `json:"recent_changes,omitempty"`
 	// Stamp is the cluster config version this content was written at: the
 	// server's Lamport clock over the config, persisted beside the content it
 	// describes so a restarted daemon resumes the clock instead of restarting it
@@ -130,21 +130,24 @@ type RemovedNode struct {
 	Change int `json:"change"`
 }
 
-// AssignmentChanges lists the latest change to each group assignment, oldest first.
-type AssignmentChanges struct {
-	// Since is the config version from which on every change is listed. An assignment that is
-	// not listed is as the config has it, at least as of this version.
-	Since   int64              `json:"since"`
-	Changes []AssignmentChange `json:"changes"`
+// RecentChanges lists the latest change to each group, floating IP and assignment, oldest first.
+type RecentChanges struct {
+	// Since is the config version from which on every change is listed. What is not listed is
+	// as the config has it, at least as of this version.
+	Since   int64          `json:"since"`
+	Changes []ConfigChange `json:"changes"`
 }
 
-// AssignmentChange is the last change to one group on one interface of one node.
-type AssignmentChange struct {
-	Node      string `json:"node"`
-	Interface string `json:"interface"`
-	Group     string `json:"group"`
-	// Assigned is what the change made of it: true after an assign, false after an unassign.
-	Assigned bool `json:"assigned"`
+// ConfigChange is the last change to one thing. With an address it is that floating IP, with a
+// node that group on that interface of it, and with neither the group itself.
+type ConfigChange struct {
+	Node      string `json:"node,omitempty"`
+	Interface string `json:"interface,omitempty"`
+	Address   string `json:"address,omitempty"`
+	// Group is the group the address is in, empty once it is removed.
+	Group string `json:"group,omitempty"`
+	// Present is what the change made of it: true after a create, an add or an assign.
+	Present bool `json:"present"`
 	// Version is that of the config the change was published in, and Origin the node it was
 	// made on. The higher one is the newer change, whichever config it is in.
 	Version int64  `json:"version"`
@@ -657,10 +660,10 @@ func (c *Config) Clone() *Config {
 		Stamp:   c.Stamp,
 	}
 
-	if c.AssignmentChanges != nil {
-		clone.AssignmentChanges = &AssignmentChanges{
-			Since:   c.AssignmentChanges.Since,
-			Changes: slices.Clone(c.AssignmentChanges.Changes),
+	if c.RecentChanges != nil {
+		clone.RecentChanges = &RecentChanges{
+			Since:   c.RecentChanges.Since,
+			Changes: slices.Clone(c.RecentChanges.Changes),
 		}
 	}
 

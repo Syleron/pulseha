@@ -173,12 +173,19 @@ func TestAnAddressRemovedFromTheConfigIsReleased(t *testing.T) {
 			t.Errorf("released %v", got)
 		}
 	})
-	t.Run("not what was never configured here", func(t *testing.T) {
+	t.Run("later if it was never configured here", func(t *testing.T) {
+		const unknown, own = "10.0.0.9/24", "10.0.0.200/24"
 		h, _, _, pass := setup(t)
-		h.members.Members["node-a"].SetActiveIPs([]string{"10.0.0.9/24"})
-		pass()
-		if got := pass(); got != nil {
-			t.Errorf("released %v", got)
+		h.members.Config().Nodes["node-a"].IP = "10.0.0.200"
+		h.members.Members["node-a"].SetActiveIPs([]string{unknown, own})
+		passes := int(unknownAddressGrace / removedAddressGrace) // each is one grace after the last
+		for range passes {
+			if got := pass(); got != nil {
+				t.Fatalf("released %v; the config with it may be late", got)
+			}
+		}
+		if got := pass(); !slices.Equal(got, []string{unknown}) {
+			t.Errorf("released %v, want %s and never the node's own address", got, unknown)
 		}
 	})
 }
@@ -209,5 +216,48 @@ func TestNothingIsMovedWhileTheVoteOnLostAddressesFails(t *testing.T) {
 				t.Errorf("%d moves", moves)
 			}
 		})
+	}
+}
+
+// END-2747: a node added an address to a group while another deleted the group. The address was
+// then up on the Active, in no group, for good.
+func TestTheActiveReleasesAnAddressThatIsInNoGroup(t *testing.T) {
+	const kept, other = "10.0.0.1/24", "10.0.0.2/24"
+	const six, sixInConfig = "2001:db8::1/64", "2001:DB8:0::1/64"
+	h, stub, _ := newSettledCoordinator(t, kept)
+	cfg := h.members.Config()
+	cfg.Pulse.Mode = "active-passive"
+	h.members.Members["node-a"].SetClaim(Claim{Status: StatusActive, ActiveIPs: []string{kept, six, other}})
+	h.members.Members["node-b"].SetClaim(Claim{Status: StatusPassive})
+	pass := func() []string {
+		h.configuredMu.Lock() // the last pass is one grace ago
+		for ip, since := range h.removedHeld {
+			if !since.IsZero() {
+				h.removedHeld[ip] = since.Add(-removedAddressGrace)
+			}
+		}
+		h.configuredMu.Unlock()
+		stub.released = nil
+		h.checkForActiveNodeFailure()
+		return stub.released
+	}
+	cfg.Groups = map[string][]string{"group1": {kept, sixInConfig}, "group2": {other}}
+	for range 8 {
+		if got := pass(); got != nil {
+			t.Fatalf("released %v with everything configured", got)
+		}
+	}
+	delete(cfg.Groups, "group2")
+	if got := pass(); got != nil {
+		t.Errorf("released %v at once; it may be on its way back", got)
+	}
+	if got := pass(); !slices.Equal(got, []string{other}) {
+		t.Errorf("released %v, want %s", got, other)
+	}
+	cfg.Groups["group2"] = []string{other}
+	for range 8 {
+		if got := pass(); got != nil {
+			t.Errorf("released %v, which is configured again", got)
+		}
 	}
 }

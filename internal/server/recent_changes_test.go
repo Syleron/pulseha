@@ -225,7 +225,7 @@ func assignedOnA(t *testing.T) (s *Server, before *config.Config) {
 	t.Helper()
 	s, _ = newConfigSyncTestServer(t, "node-a", "node-b", "node-c")
 	s.config.Nodes["node-a"].IPGroups = map[string][]string{}
-	s.config.AssignmentChanges = &config.AssignmentChanges{Since: 10}
+	s.config.RecentChanges = &config.RecentChanges{Since: 10}
 	before = copyConfig(t, s)
 	setStamp(s, 67, "node-a")
 	assign(t, s, "node-a")
@@ -233,26 +233,26 @@ func assignedOnA(t *testing.T) (s *Server, before *config.Config) {
 }
 
 func TestWhichOfTwoConfigsKnowsMoreAboutAnAssignment(t *testing.T) {
-	unassignedAt := func(version int64, origin string) []config.AssignmentChange {
-		return []config.AssignmentChange{{Node: "node-a", Interface: "eth0", Group: "group1", Version: version, Origin: origin}}
+	unassignedAt := func(version int64, origin string) []config.ConfigChange {
+		return []config.ConfigChange{{Node: "node-a", Interface: "eth0", Group: "group1", Version: version, Origin: origin}}
 	}
 	for name, tc := range map[string]struct {
-		changes *config.AssignmentChanges
+		changes *config.RecentChanges
 		stamp   configStamp
 		kept    bool
 	}{
-		"the sender has not heard of it":      {&config.AssignmentChanges{Since: 10}, configStamp{75, "node-c"}, true},
-		"the sender undid it":                 {&config.AssignmentChanges{Since: 10, Changes: unassignedAt(69, "node-b")}, configStamp{75, "node-c"}, false},
-		"the sender has an older change":      {&config.AssignmentChanges{Since: 10, Changes: unassignedAt(60, "node-b")}, configStamp{75, "node-c"}, true},
-		"undone at the same moment":           {&config.AssignmentChanges{Since: 10, Changes: unassignedAt(68, "node-b")}, configStamp{68, "node-b"}, false},
-		"the sender's list begins later":      {&config.AssignmentChanges{Since: 70}, configStamp{75, "node-c"}, false},
+		"the sender has not heard of it":      {&config.RecentChanges{Since: 10}, configStamp{75, "node-c"}, true},
+		"the sender undid it":                 {&config.RecentChanges{Since: 10, Changes: unassignedAt(69, "node-b")}, configStamp{75, "node-c"}, false},
+		"the sender has an older change":      {&config.RecentChanges{Since: 10, Changes: unassignedAt(60, "node-b")}, configStamp{75, "node-c"}, true},
+		"undone at the same moment":           {&config.RecentChanges{Since: 10, Changes: unassignedAt(68, "node-b")}, configStamp{68, "node-b"}, false},
+		"the sender's list begins later":      {&config.RecentChanges{Since: 70}, configStamp{75, "node-c"}, false},
 		"an older build, later":               {nil, configStamp{69, "node-b"}, false},
 		"an older build, at the same moment":  {nil, configStamp{68, "node-b"}, true},
 		"an older build that has no versions": {nil, configStamp{}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, incoming := assignedOnA(t)
-			incoming.AssignmentChanges = tc.changes
+			incoming.RecentChanges = tc.changes
 			applyConfigPayload(t, s, incoming, allActive, "node-b", tc.stamp)
 			if got := isAssigned(s, "node-a"); got != tc.kept {
 				t.Errorf("assigned = %v, want %v", got, tc.kept)
@@ -283,7 +283,7 @@ func TestAnAssignmentDoesNotBringBackWhatWasDeleted(t *testing.T) {
 			s, _ := newConfigSyncTestServer(t, "node-a", "node-b", "node-c")
 			s.config.Nodes["node-c"].IPGroups = map[string][]string{}
 			incoming := copyConfig(t, s)
-			incoming.AssignmentChanges = &config.AssignmentChanges{Since: 10}
+			incoming.RecentChanges = &config.RecentChanges{Since: 10}
 			setStamp(s, 67, "node-a")
 			assign(t, s, "node-c")
 			if gone == "group" {
@@ -302,7 +302,7 @@ func TestAnAssignmentDoesNotBringBackWhatWasDeleted(t *testing.T) {
 			if got := heldStamp(s); got.origin != "node-b" {
 				t.Errorf("published a config of its own, %v", got)
 			}
-			if got := copyConfig(t, s).AssignmentChanges.Changes; len(got) != 0 {
+			if got := copyConfig(t, s).RecentChanges.Changes; len(got) != 0 {
 				t.Errorf("still lists %v", got)
 			}
 		})
@@ -338,15 +338,15 @@ func TestWhatIsDeletedTakesItsAssignmentsAlong(t *testing.T) {
 			away := s.config.Clone()
 
 			remove(t, s)
-			got, _ := changeTo(s.config.AssignmentChanges, groupAssignment{"node-c", "eth0", "group1"})
-			if got.Assigned || got.Version <= 68 {
+			got, _ := changeTo(s.config.RecentChanges, anAssignment("node-c", "eth0", "group1"))
+			if got.Present || got.Version <= 68 {
 				t.Fatalf("the list says %+v, want unassigned and newer than the assign", got)
 			}
 
 			back := away.Clone() // the group and the node exist again, unassigned
 			back.Nodes["node-c"].IPGroups = map[string][]string{}
-			back.AssignmentChanges = s.config.AssignmentChanges
-			if again := keepNewerAssignments(away.AssignmentChanges, back, 80); len(again) != 0 {
+			back.RecentChanges = s.config.RecentChanges
+			if again := keepNewerChanges(away.RecentChanges, back, 80); len(again) != 0 {
 				t.Errorf("a node that was away made %v again", again)
 			}
 		})
@@ -365,10 +365,10 @@ func TestTheListIsSavedWithTheAssignment(t *testing.T) {
 	if err := json.Unmarshal(data, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(saved.AssignmentChanges, s.config.AssignmentChanges) {
-		t.Fatalf("saved %+v, holds %+v", saved.AssignmentChanges, s.config.AssignmentChanges)
+	if !reflect.DeepEqual(saved.RecentChanges, s.config.RecentChanges) {
+		t.Fatalf("saved %+v, holds %+v", saved.RecentChanges, s.config.RecentChanges)
 	}
-	if again := keepNewerAssignments(saved.AssignmentChanges, without, 75); len(again) != 1 {
+	if again := keepNewerChanges(saved.RecentChanges, without, 75); len(again) != 1 {
 		t.Errorf("after a restart the node made %v again, want its assignment", again)
 	}
 }
@@ -377,7 +377,7 @@ func TestTheListIsSavedWithTheAssignment(t *testing.T) {
 func TestTheListIsNotPartOfTheFingerprint(t *testing.T) {
 	s, _ := assignedOnA(t)
 	with := hashOf(t, s.config)
-	s.config.AssignmentChanges = nil
+	s.config.RecentChanges = nil
 	if hashOf(t, s.config) != with {
 		t.Error("two configs that differ only in the list have different fingerprints")
 	}
@@ -385,11 +385,11 @@ func TestTheListIsNotPartOfTheFingerprint(t *testing.T) {
 
 func TestTheListIsBounded(t *testing.T) {
 	cfg := &config.Config{Nodes: map[string]*config.Node{"n": {}}}
-	for i := range maxAssignmentChanges + 5 {
-		recordAssignment(cfg, groupAssignment{"n", "eth0", fmt.Sprint("g", i)}, int64(i), "n")
+	for i := range maxRecentChanges + 5 {
+		noteChange(cfg, int64(i), "n", anAssignment("n", "eth0", fmt.Sprint("g", i)))
 	}
-	got := cfg.AssignmentChanges
-	if len(got.Changes) != maxAssignmentChanges || got.Since != 5 || got.Changes[0].Version != 6 {
+	got := cfg.RecentChanges
+	if len(got.Changes) != maxRecentChanges || got.Since != 5 || got.Changes[0].Version != 6 {
 		t.Errorf("%d changes since %d, the first at %d", len(got.Changes), got.Since, got.Changes[0].Version)
 	}
 }
